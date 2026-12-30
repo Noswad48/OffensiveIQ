@@ -45,11 +45,11 @@ def test_success_formula_matches_existing_rules():
     assert oiq.is_success(3, 8, 4, "GL", 4, False) is True
 
 
-def test_blitz_no_is_not_pressure_and_blank_is_untagged():
+def test_blitz_blank_and_no_tags_mean_no_pressure():
     assert oiq.read_blitz("No") == (False, "No pressure", True)
     assert oiq.read_blitz("No Blitz") == (False, "No pressure", True)
     assert oiq.read_blitz("0") == (False, "No pressure", True)
-    assert oiq.read_blitz("")[0] is None
+    assert oiq.read_blitz("") == (False, "No pressure", True)
     assert oiq.read_blitz("None") == (False, "No pressure", True)
     assert oiq.read_blitz("1")[0] is True
     assert oiq.read_blitz("MIKE A")[0] is True
@@ -117,7 +117,7 @@ def test_skipped_rows_are_counted():
     assert {p["rp"] for p in plays} == {"Run", "RPO", "Pass"}
 
 
-def test_pressure_rate_uses_tagged_snaps_only():
+def test_pressure_rate_counts_blank_as_no_pressure():
     rows = [
         _row(BLITZ="No"),
         _row(BLITZ="0"),
@@ -126,12 +126,12 @@ def test_pressure_rate_uses_tagged_snaps_only():
         _row(BLITZ=""),
     ]
     plays, _ = oiq.load_plays(pd.DataFrame(rows))
-    pr = oiq.pressure_stats(plays)
-    assert pr["tagged"] == 3
-    assert pr["untagged"] == 2
+    pr = oiq.pressure_stats(plays, available=True)
     assert pr["pressed"] == 1
-    assert pr["rate_tagged"] == 33
-    assert pr["rate_blank_as_no"] == 20
+    assert pr["n"] == 5
+    assert pr["rate_tagged"] == 20
+    assert pr["phrase"] == "20% (1 of 5)"
+    assert "untagged" not in pr["phrase"]
 
 
 def test_third_and_long_tell_and_counts():
@@ -182,6 +182,125 @@ def test_report_outputs_agree_on_pressure_and_snaps():
     text = " ".join(str(c.value) for row in summary.iter_rows(max_row=20, max_col=8) for c in row if c.value)
     assert "3 of 12" in text
     assert "77%" not in text
+
+
+def _output_text(report):
+    from openpyxl import load_workbook
+    from pptx import Presentation
+
+    chunks = [oiq.build_html(report)]
+    wb = load_workbook(io.BytesIO(oiq.build_excel(report)))
+    for ws in wb.worksheets:
+        for row in ws.iter_rows(values_only=True):
+            chunks.extend(str(v) for v in row if v is not None)
+    prs = Presentation(io.BytesIO(oiq.build_pptx(report)))
+    for slide in prs.slides:
+        for shape in slide.shapes:
+            if shape.has_text_frame:
+                chunks.append(shape.text_frame.text)
+            if shape.has_table:
+                for row in shape.table.rows:
+                    chunks.extend(cell.text for cell in row.cells)
+    chunks.extend(report.get("takeaways") or [])
+    return "\n".join(chunks).lower()
+
+
+def test_outputs_contain_no_advice_language():
+    rows = []
+    for i in range(16):
+        rows.append(_row(
+            DN=3 if i < 8 else 1,
+            DIST=2 if i < 8 else 10,
+            BLITZ="MIKE A" if i < 8 else "No",
+            **{"OFF FORM": "Empty" if i < 8 else "2x2", "OFF PLAY": "Screen", "PLAY TYPE": "Pass", "GN/LS": 16 if i % 4 == 0 else 6},
+        ))
+    report = oiq.analyze_dataframe(pd.DataFrame(rows), "Lincoln", "5", "Oct 3")
+    text = _output_text(report)
+    for phrase in oiq.ADVICE_PHRASES:
+        assert phrase not in text, phrase
+    assert "your run calls" in text
+
+
+def test_empty_situation_says_no_snaps():
+    rows = [_row(DN=1, DIST=10) for _ in range(8)]
+    report = oiq.analyze_dataframe(pd.DataFrame(rows), "Lincoln", "5", "")
+    short = [s for s in report["situations"] if s["name"] == "1st & short"][0]
+    assert short["n"] == 0
+    assert short["pressure"]["phrase"] == "No snaps"
+    assert "blitz was not tagged" not in short["pressure"]["phrase"].lower()
+
+
+def test_findings_rank_pressure_away_from_normal():
+    rows = []
+    # 24 ordinary snaps, pressure on 6
+    for i in range(24):
+        rows.append(_row(BLITZ="MIKE A" if i < 6 else "No", **{"OFF FORM": "2x2"}))
+    # 12 empty snaps, pressure on 9
+    for i in range(12):
+        rows.append(_row(BLITZ="MIKE A" if i < 9 else "No", **{"OFF FORM": "Empty"}))
+    report = oiq.analyze_dataframe(pd.DataFrame(rows), "Lincoln", "5", "")
+    joined = " ".join(report["takeaways"])
+    assert "Empty: pressure on 9 of 12" in joined
+    assert "overall pressure" in joined.lower()
+    assert not any(line.startswith("Base front") for line in report["takeaways"])
+    assert not any(line.startswith("Base coverage") for line in report["takeaways"])
+
+
+def test_success_plays_need_four_calls_and_explosives_are_listed():
+    rows = [_row(**{"OFF PLAY": "Mesh", "PLAY TYPE": "Pass", "GN/LS": 18, "PASS ZONE": "3"}) for _ in range(4)]
+    rows += [_row(**{"OFF PLAY": "Screen", "PLAY TYPE": "Pass", "GN/LS": 2}) for _ in range(3)]
+    report = oiq.analyze_dataframe(pd.DataFrame(rows), "Lincoln", "5", "")
+    names = [r["name"] for r in report["success_plays"]]
+    assert "Mesh" in names
+    assert "Screen" not in names
+    assert report["success_plays"][0]["n"] >= 4
+    assert len(report["explosives"]) == 4
+    assert report["explosives"][0]["play"] == "Mesh"
+    assert report["shots"]["tagged"] is True
+    assert report["shots"]["rows"][0]["zone"] == "3"
+
+
+def test_versus_pressure_does_not_show_a_100_percent_rate():
+    rows = [_row(BLITZ="MIKE A") for _ in range(8)] + [_row(BLITZ="No") for _ in range(8)]
+    report = oiq.analyze_dataframe(pd.DataFrame(rows), "Lincoln", "5", "")
+    row = [r for r in report["call_sheet"] if r["name"] == "Versus pressure"][0]
+    assert "100%" not in row["pressure"]
+    assert "8 pressure snaps" == row["pressure"]
+
+
+def test_file_with_no_blitz_tags_does_not_report_zero_percent():
+    rows = [_row(BLITZ="") for _ in range(8)]
+    report = oiq.analyze_dataframe(pd.DataFrame(rows), "Lincoln", "5", "")
+    assert report["pressure_ok"] is False
+    assert report["pressure_note"] == "No blitzes are tagged in this file"
+    html = oiq.build_html(report).lower()
+    assert html.count("no blitzes are tagged in this file") == 1
+    text = _output_text(report)
+    assert "pressure on 0 of" not in text
+    assert "0% (0 of 8)" not in html or "big plays" in html
+    assert report["pressure"]["phrase"] == "—"
+    assert "untagged" not in text
+    from openpyxl import load_workbook
+    wb = load_workbook(io.BytesIO(oiq.build_excel(report)))
+    summary = " ".join(str(v) for row in wb["1. Game Plan Summary"].iter_rows(values_only=True) for v in row if v).lower()
+    assert summary.count("no blitzes are tagged in this file") == 1
+
+    bare = pd.DataFrame([{k: v for k, v in _row().items() if k != "BLITZ"} for _ in range(8)])
+    report2 = oiq.analyze_dataframe(bare, "Lincoln", "5", "")
+    assert report2["pressure_ok"] is False
+    assert "No blitzes are tagged in this file" in oiq.build_html(report2)
+
+
+def test_one_game_with_no_blitz_tags_is_named():
+    rows = []
+    for i in range(8):
+        rows.append(_row(BLITZ="MIKE A" if i < 3 else "", GAME="Central"))
+    for _ in range(8):
+        rows.append(_row(BLITZ="", GAME="Lincoln"))
+    report = oiq.analyze_dataframe(pd.DataFrame(rows), "Scout", "5", "")
+    assert report["pressure_ok"] is True
+    assert report["game_notes"] == ["Lincoln: no blitzes are tagged in this game."]
+    assert "Lincoln: no blitzes are tagged in this game." in oiq.build_html(report)
 
 
 def test_down_distance_pressure_is_not_divided_by_all_plays():

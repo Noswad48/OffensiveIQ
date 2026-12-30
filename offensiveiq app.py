@@ -266,7 +266,7 @@ html,body,[class*="css"]{font-family:'Barlow',sans-serif;background-color:#0a162
 st.markdown('<div class="main-title">Offensive<span style="color:#1a5276">IQ</span></div>', unsafe_allow_html=True)
 st.markdown('<div style="font-size:16px;color:rgba(240,237,232,.55);margin-bottom:24px;font-weight:300">Scout the next opponent\'s defense. Upload film of them playing other teams. The report tells you who they are, what you will see, and where to start the call sheet.</div>', unsafe_allow_html=True)
 
-st.info("Tag DEF FRONT, COVERAGE, and BLITZ while you watch. If a blank BLITZ means no pressure for your staff, tag 0 or No so those snaps are not treated as unknown.")
+st.info("Tag DEF FRONT, COVERAGE, and BLITZ while you watch. A blank BLITZ cell counts as no pressure.")
 
 with st.expander("What Hudl columns do I need?", expanded=False):
     st.markdown(
@@ -368,7 +368,7 @@ if uploaded and st.button("⚡ RUN ANALYSIS"):
                     ("Snaps used", str(ov["n"])),
                     ("Base front", top_phrase(plays, "front") if tags["front"] else "Tag DEF FRONT"),
                     ("Base coverage", top_phrase(plays, "cov") if tags["coverage"] else "Tag COVERAGE"),
-                    ("Pressure", pr["phrase"] if pr["tagged"] else "Tag BLITZ"),
+                    ("Pressure", pr["phrase"] if report.get("pressure_ok") else "—"),
                     ("Offense won the down", "—" if ov["success"] is None else f"{ov['success']}% ({ov['won']} of {ov['won_n']})"),
                 ]
                 cols = st.columns(5)
@@ -378,9 +378,13 @@ if uploaded and st.button("⚡ RUN ANALYSIS"):
                         unsafe_allow_html=True,
                     )
 
-                st.markdown("### Things to know")
+                st.markdown("### Findings farthest from their normal")
                 for sentence in report["takeaways"]:
                     st.markdown(f"**{sentence}**")
+                if report.get("pressure_note"):
+                    st.info(report["pressure_note"])
+                for note in report.get("game_notes") or []:
+                    st.info(note)
                 for note in report["notes"]:
                     st.info(note)
 

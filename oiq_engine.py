@@ -41,12 +41,42 @@ COLUMN_ALIASES = {
     "GAP":         ["GAP", "RUN GAP"],
     "PASS ZONE":   ["PASS ZONE", "PASSZONE", "THROW ZONE"],
     "PROTECTION":  ["PROTECTION", "PROT", "PASS PRO"],
+    "GAME":        ["GAME", "GAME NAME", "GAME ID", "OPPONENT", "OPP"],
 }
 
 REQUIRED_COLS = ["PLAY TYPE", "YARD LN", "DN", "DIST"]
 
 MIN_N = 8
 TELL_PCT = 60
+SUCCESS_MIN_CALLS = 4
+# How far a number must sit from this defense's own normal before it is colored.
+COLOR_RATE_GAP = 15
+COLOR_YARD_GAP = 1.5
+
+# Dawson decided: a blank BLITZ cell means no blitz.
+NO_BLITZ_FILE = "No blitzes are tagged in this file"
+
+COLOR_KEY = (
+    "Color key: green means the number is well above this defense's own normal on 8 or more snaps. "
+    "Red means well below their normal, or pressure well above their normal. "
+    "Uncolored means near their normal. The words in the cell say the same thing as the color."
+)
+
+ADVICE_PHRASES = (
+    "idea to consider",
+    "general idea",
+    "idea from this film",
+    "attack this",
+    "you should",
+    "do this",
+    "call this",
+    "beat them",
+    "consider calling",
+    "offenses often",
+    "max-protect",
+    "max protect",
+    "what they tend to show",
+)
 
 ZONE_LIST = ["BZ", "OF", "MF", "FZ", "RZ", "GL"]
 ZONE_NAMES = {
@@ -92,9 +122,9 @@ HOW_TO_READ = (
     "Offense won the down means a run or pass gained enough to stay on schedule: "
     "4+ yards on 1st & 10, half the distance on 2nd, a first down on 3rd or 4th. "
     "A touchdown always counts. A big play is a 10+ yard run or a 15+ yard pass. "
-    "Green means this defense gave up yards or the offense won the down often. "
-    "Red is a warning: they held up, or they bring pressure. "
-    "Every percentage shows its count. Fewer than 8 snaps is a small sample — do not call a tendency from it."
+    "Every percentage shows its count. Fewer than 8 snaps is a small sample. "
+    "A blank BLITZ cell counts as no pressure, the same as No, No Blitz, None, or 0. "
+    + COLOR_KEY
 )
 
 OFFENSE_WON_HELP = (
@@ -102,15 +132,6 @@ OFFENSE_WON_HELP = (
     "4+ yards on 1st & 10, half the distance on 2nd, a first down on 3rd/4th. "
     "A touchdown always counts."
 )
-
-GENERAL_IDEAS = {
-    "Cover 3": "General idea, not from this film: vs Cover 3, offenses often use flood, smash, or curl-flat to stretch the three deep defenders.",
-    "Cover 2": "General idea, not from this film: vs Cover 2, offenses often attack the hole between the corner and the safety, or run at the alley.",
-    "Cover 4": "General idea, not from this film: vs Cover 4, offenses often run the ball or throw the seams between the four deep defenders.",
-    "Cover 1": "General idea, not from this film: vs man coverage, offenses often use motion, rubs, and isolation routes.",
-    "Cover 0": "General idea, not from this film: vs Cover 0, offenses often throw hot or max-protect and take a shot.",
-    "pressure": "General idea, not from this film: vs pressure, offenses often use screens, draws, quick game, or max protection.",
-}
 
 NO_PRESSURE_TAGS = {
     "0", "0.0", "NO", "N", "NONE", "NO BLITZ", "NO PRESSURE", "NOBLITZ",
@@ -328,13 +349,11 @@ def classify_play_type(raw):
 def read_blitz(raw):
     """Return (blitzed, label, tagged).
 
-    blitzed is True, False, or None if untagged.
-    Blank is untagged, not confirmed no pressure.
-    Explicit no-pressure tags (0, No, No Blitz, None) stay no pressure.
+    A blank cell, No, No Blitz, None, and 0 all mean no pressure.
     """
     s = _clean(raw)
     if not s:
-        return None, "Not tagged", False
+        return False, "No pressure", True
     key = s.upper()
     if key in NO_PRESSURE_TAGS:
         return False, "No pressure", True
@@ -442,6 +461,7 @@ def load_plays(df):
             "gap": _clean(row.get("GAP", "")),
             "pass_zone": _clean(row.get("PASS ZONE", "")),
             "prot": _clean(row.get("PROTECTION", "")),
+            "game": _clean(row.get("GAME", "")),
             "family": formation_family(row.get("OFF FORM", "")),
             "pers_family": personnel_family(row.get("PERSONNEL", "")),
             "motion_bucket": motion_bucket(row.get("MOTION", "")),
@@ -524,30 +544,56 @@ def top_phrase(plays, key):
     return f"{t['v']}, {t['n']} of {t['of']}"
 
 
-def pressure_stats(plays):
-    tagged = [p for p in plays if p.get("blitzed") is not None]
-    untagged = [p for p in plays if p.get("blitzed") is None]
-    pressed = [p for p in tagged if p.get("blitzed") is True]
-    no_p = [p for p in tagged if p.get("blitzed") is False]
+def pressure_available(plays, matched=None):
+    """Pressure rates are shown only when at least one blitz is tagged in the file."""
+    if matched is not None and "BLITZ" not in matched:
+        return False
+    return any(p.get("blitzed") is True for p in plays)
+
+
+def games_without_blitz(plays):
+    """Name a game only when a game column exists and that whole game has no blitz tag."""
+    games = []
+    seen = []
+    for p in plays:
+        name = _clean(p.get("game", ""))
+        if name and name not in seen:
+            seen.append(name)
+    if not seen:
+        return []
+    for name in seen:
+        group = [p for p in plays if _clean(p.get("game", "")) == name]
+        if group and not any(p.get("blitzed") is True for p in group):
+            games.append(name)
+    return games
+
+
+def pressure_stats(plays, available=True):
+    pressed = [p for p in plays if p.get("blitzed") is True]
+    no_p = [p for p in plays if p.get("blitzed") is not True]
+    if not plays:
+        phrase = "No snaps"
+        rate = None
+    elif not available:
+        phrase = "—"
+        rate = None
+    else:
+        phrase = pct_phrase(len(pressed), len(plays))
+        rate = pct(len(pressed), len(plays))
     return {
         "n": len(plays),
-        "tagged": len(tagged),
-        "untagged": len(untagged),
+        "tagged": len(plays) if available else 0,
         "pressed": len(pressed),
         "no_pressure": len(no_p),
-        "rate_tagged": pct(len(pressed), len(tagged)) if tagged else None,
-        "rate_blank_as_no": pct(len(pressed), len(plays)) if plays else None,
-        "phrase": (
-            "BLITZ was not tagged"
-            if not tagged
-            else pct_phrase(len(pressed), len(tagged))
-        ),
+        "rate_tagged": rate,
+        "phrase": phrase,
+        "available": bool(available and plays),
     }
 
 
-def situation_row(plays, label):
+def situation_row(plays, label, pressure_ok=True):
     s = summarize(plays)
-    pr = pressure_stats(plays)
+    pr = pressure_stats(plays, available=pressure_ok)
     s.update({
         "name": label,
         "front": top_phrase(plays, "front"),
@@ -573,7 +619,7 @@ def _group_rows(plays, key, min_n=0):
     for name, lst in groups.items():
         row = summarize(lst)
         row["name"] = name
-        row["pressure"] = pressure_stats(lst)
+        row["pressure"] = pressure_stats(lst, available=any(p.get("blitzed") is True for p in plays))
         rows.append(row)
     rows.sort(key=lambda r: (-r["n"], r["name"]))
     if min_n:
@@ -630,15 +676,14 @@ def predictability(plays):
         for key, kind in (("front", "front"), ("cov", "coverage"), ("blitz", "pressure")):
             if key == "blitz":
                 pool = [p for p in lst if p.get("blitzed") is True]
-                tagged = [p for p in lst if p.get("blitzed") is not None]
-                if len(tagged) >= MIN_N and pct(len(pool), len(tagged)) >= TELL_PCT:
+                if len(lst) >= MIN_N and pool and pct(len(pool), len(lst)) >= TELL_PCT:
                     tells.append({
                         "situation": label,
                         "call": "Pressure",
                         "kind": "pressure",
                         "top_n": len(pool),
-                        "n": len(tagged),
-                        "phrase": f"{label}: pressure, {len(pool)} of {len(tagged)} tagged snaps.",
+                        "n": len(lst),
+                        "phrase": f"{label}: pressure, {len(pool)} of {len(lst)} snaps.",
                     })
                 continue
             tops = top_counts(lst, key, 1)
@@ -685,11 +730,6 @@ def missing_tag_notes(tags):
         notes.append("DEF FRONT is not tagged. Front reports need that column. FRONT also works.")
     if not tags["coverage"]:
         notes.append("COVERAGE is not tagged. Coverage reports need that column. COV also works.")
-    if not tags["blitz"]:
-        notes.append(
-            "BLITZ is not tagged. Pressure reports need that column. "
-            "If your staff leaves BLITZ blank to mean no pressure, tag 0 or No on those snaps so blanks are not treated as unknown."
-        )
     if not tags["form"]:
         notes.append("OFF FORM is not tagged. Formation reports need the names you use in Hudl.")
     if not tags["pers"]:
@@ -701,114 +741,221 @@ def missing_tag_notes(tags):
     return notes
 
 
-def takeaways(plays, tags):
-    lines = []
+def _finding_groups(plays):
+    groups = []
+    for label, fn in DD_BUCKETS:
+        groups.append((label, [p for p in plays if fn(p)]))
+    for z in ZONE_LIST:
+        groups.append((ZONE_NAMES[z], [p for p in plays if p["zone"] == z]))
+    for name, lst in _named_groups(plays, "form"):
+        groups.append((name, lst))
+    for name, lst in _named_groups(plays, "family"):
+        groups.append((name, lst))
+    for name, lst in _named_groups(plays, "pers"):
+        groups.append((f"Personnel {name}", lst))
+    return groups
+
+
+def rank_findings(plays, tags, pressure_ok=True):
+    """Facts that sit farthest from this defense's own normal. 8+ snaps only."""
     if len(plays) < MIN_N:
-        return [f"Only {len(plays)} snaps made it into this report. That is too few to call a tendency. Watch the film log and tag more plays."]
-    if tags["front"]:
-        t = top_counts(plays, "front", 1)
-        if t:
-            lines.append(f"Base front is {t[0]['v']}: {t[0]['n']} of {t[0]['of']} tagged snaps.")
-    if tags["coverage"]:
-        t = top_counts(plays, "cov", 1)
-        if t:
-            lines.append(f"Base coverage is {t[0]['v']}: {t[0]['n']} of {t[0]['of']} tagged snaps.")
-    pr = pressure_stats(plays)
-    if pr["tagged"]:
-        extra = ""
-        if pr["untagged"]:
-            extra = f" {pr['untagged']} snaps have no BLITZ tag. If blank means no pressure for your staff, the rate is {pr['rate_blank_as_no']}% ({pr['pressed']} of {pr['n']})."
-        lines.append(f"They brought pressure on {pr['phrase']} tagged snaps.{extra}")
-    third = [p for p in plays if p["dn"] == 3 and p["dist"] >= 7]
-    if len(third) >= MIN_N and tags["coverage"]:
-        t = top_counts(third, "cov", 1)
-        if t and pct(t[0]["n"], t[0]["of"]) >= TELL_PCT:
-            lines.append(f"3rd & long (7+): {t[0]['v']}, {t[0]['n']} of {t[0]['of']} times.")
-    cov_rows = _group_rows(plays, "cov")
-    hurt = [r for r in cov_rows if r["n"] >= MIN_N and r["ypp"] is not None]
-    if hurt:
-        worst = max(hurt, key=lambda r: r["ypp"])
-        lines.append(
-            f"Other offenses gained the most against {worst['name']}: {worst['ypp']} yards a play on {worst['n']} snaps."
-        )
-    return lines[:5]
+        return [f"Only {len(plays)} snaps made it into this report. That is too few for a tendency."]
+    overall = summarize(plays)
+    overall_pr = pressure_stats(plays, available=pressure_ok)
+    base_front = (top_counts(plays, "front", 1) or [None])[0]
+    base_cov = (top_counts(plays, "cov", 1) or [None])[0]
+    findings = []
+    seen = set()
+
+    def add(key, score, text):
+        if key in seen:
+            return
+        seen.add(key)
+        findings.append((score, text))
+
+    for label, lst in _finding_groups(plays):
+        n = len(lst)
+        if n < MIN_N:
+            continue
+        pr = pressure_stats(lst, available=pressure_ok)
+        if tags["blitz"] and n >= MIN_N and overall_pr["rate_tagged"] is not None and pr["rate_tagged"] is not None:
+            diff = pr["rate_tagged"] - overall_pr["rate_tagged"]
+            if abs(diff) >= COLOR_RATE_GAP:
+                add(
+                    ("pressure", label),
+                    abs(diff) * (n ** 0.5),
+                    f"{label}: pressure on {pr['pressed']} of {n} snaps ({pr['rate_tagged']}%). "
+                    f"Their overall pressure: {overall_pr['pressed']} of {overall_pr['n']} ({overall_pr['rate_tagged']}%).",
+                )
+        if tags["coverage"]:
+            top = top_counts(lst, "cov", 1)
+            if top and top[0]["of"] >= MIN_N:
+                share = pct(top[0]["n"], top[0]["of"])
+                overall_share = pct(sum(1 for p in plays if p.get("cov") == top[0]["v"]), len(_filled(plays, "cov")))
+                if abs(share - overall_share) >= COLOR_RATE_GAP:
+                    add(
+                        ("coverage", label, top[0]["v"]),
+                        abs(share - overall_share) * (top[0]["of"] ** 0.5),
+                        f"{label}: {top[0]['v']}, {top[0]['n']} of {top[0]['of']}. "
+                        f"Overall {top[0]['v']}: {sum(1 for p in plays if p.get('cov') == top[0]['v'])} of {len(_filled(plays, 'cov'))}.",
+                    )
+        if tags["front"]:
+            top = top_counts(lst, "front", 1)
+            if top and top[0]["of"] >= MIN_N:
+                share = pct(top[0]["n"], top[0]["of"])
+                overall_n = sum(1 for p in plays if p.get("front") == top[0]["v"])
+                overall_share = pct(overall_n, len(_filled(plays, "front")))
+                # Skip the base front unless this spot uses it far more or less than usual.
+                if abs(share - overall_share) >= COLOR_RATE_GAP:
+                    add(
+                        ("front", label, top[0]["v"]),
+                        abs(share - overall_share) * (top[0]["of"] ** 0.5),
+                        f"{label}: {top[0]['v']}, {top[0]['n']} of {top[0]['of']}. "
+                        f"Overall {top[0]['v']}: {overall_n} of {len(_filled(plays, 'front'))}.",
+                    )
+        row = summarize(lst)
+        if row["ypp"] is not None and overall["ypp"] is not None and abs(row["ypp"] - overall["ypp"]) >= COLOR_YARD_GAP:
+            add(
+                ("yards", label),
+                abs(row["ypp"] - overall["ypp"]) * 10 * (n ** 0.5),
+                f"{label}: other offenses gained {row['ypp']} yards a play on {n} snaps. "
+                f"Their overall: {overall['ypp']} yards a play on {overall['n']} snaps.",
+            )
+        if row["success"] is not None and overall["success"] is not None and abs(row["success"] - overall["success"]) >= COLOR_RATE_GAP:
+            add(
+                ("success", label),
+                abs(row["success"] - overall["success"]) * (row["won_n"] ** 0.5),
+                f"{label}: offense won the down on {row['won']} of {row['won_n']} snaps ({row['success']}%). "
+                f"Their overall: {overall['won']} of {overall['won_n']} ({overall['success']}%).",
+            )
+
+    # Coverage and front looks, compared with the same defense's overall yards.
+    for key, tagged in (("cov", tags["coverage"]), ("front", tags["front"])):
+        if not tagged:
+            continue
+        for row in _group_rows(plays, key):
+            if row["n"] < MIN_N or row["ypp"] is None or overall["ypp"] is None:
+                continue
+            if abs(row["ypp"] - overall["ypp"]) >= COLOR_YARD_GAP:
+                add(
+                    ("look-yards", key, row["name"]),
+                    abs(row["ypp"] - overall["ypp"]) * 10 * (row["n"] ** 0.5),
+                    f"{row['name']}: other offenses gained {row['ypp']} yards a play on {row['n']} snaps. "
+                    f"Their overall: {overall['ypp']} yards a play on {overall['n']} snaps.",
+                )
+
+    findings.sort(key=lambda item: -item[0])
+    lines = [text for _, text in findings[:6]]
+    if not lines:
+        lines.append("No spot with 8 or more snaps sat far from their overall numbers.")
+    # Base front and coverage stay in Who they are. Do not repeat them here.
+    _ = (base_front, base_cov)
+    return lines
 
 
-def call_sheet_rows(plays, tags):
+def takeaways(plays, tags, pressure_ok=True):
+    return rank_findings(plays, tags, pressure_ok)
+
+
+def call_sheet_rows(plays, tags, pressure_ok=True):
     rows = []
     for label, fn in CALL_SHEET_ROWS:
         if fn is None:
             rows.append({
                 "name": label,
-                "n": 0,
-                "they_show": "Write your openers here. Use the 1st & 10 look as a starting point.",
-                "idea": "",
-                "general": "",
+                "n": "",
+                "front": "",
+                "cov": "",
+                "pressure": "",
                 "blank": True,
             })
             continue
         lst = [p for p in plays if fn(p)]
-        sit = situation_row(lst, label)
-        they = []
-        if lst:
-            they.append(f"{len(lst)} snaps")
-            if tags["front"] and sit["front"] != "—":
-                they.append(f"front {sit['front']}")
-            if tags["coverage"] and sit["cov"] != "—":
-                they.append(f"coverage {sit['cov']}")
-            if sit["pressure"]["tagged"]:
-                they.append(f"pressure {sit['pressure']['phrase']}")
-            elif not tags["blitz"]:
-                they.append("pressure not tagged")
+        sit = situation_row(lst, label, pressure_ok)
+        if not lst:
+            front = cov = pressure = "No snaps"
         else:
-            they.append("No snaps in this spot on this film.")
-        idea = ""
-        general = ""
-        if len(lst) >= MIN_N:
-            # Film-tied idea: best concept or formation with a count
-            concepts = _group_rows([p for p in lst if p.get("play")], "play")
-            concepts = [c for c in concepts if c["n"] >= MIN_N and c["ypp"] is not None]
-            if concepts:
-                best = max(concepts, key=lambda r: (r["ypp"], r["n"]))
-                idea = (
-                    f"Idea to consider, from this film: other offenses gained {best['ypp']} yards a play "
-                    f"with {best['name']} ({best['n']} snaps) in this spot. That is not proof it will work for us."
-                )
+            front = sit["front"] if tags["front"] else "Front not tagged"
+            cov = sit["cov"] if tags["coverage"] else "Coverage not tagged"
+            if label == "Versus pressure":
+                pressure = f"{len(lst)} pressure snaps"
+            elif pressure_ok:
+                pressure = sit["pressure"]["phrase"]
             else:
-                idea = "No concept had 8 or more snaps in this spot. Do not hang a call on a handful of plays."
-            cov = sit["cov_top"]["v"] if sit["cov_top"]["n"] else ""
-            if cov in GENERAL_IDEAS:
-                general = GENERAL_IDEAS[cov]
-            if sit["pressure"]["rate_tagged"] and sit["pressure"]["rate_tagged"] >= 40:
-                general = (general + " " if general else "") + GENERAL_IDEAS["pressure"]
-        elif lst:
-            idea = "Small sample. Do not hang a call on this count alone."
+                pressure = "—"
+            if 0 < len(lst) < MIN_N:
+                front = front + " · small sample"
         rows.append({
             "name": label,
             "n": len(lst),
-            "they_show": "; ".join(they),
-            "idea": idea,
-            "general": general.strip(),
+            "front": front,
+            "cov": cov,
+            "pressure": pressure,
             "blank": False,
-            "small": len(lst) < MIN_N,
+            "small": 0 < len(lst) < MIN_N,
             "sit": sit,
         })
     return rows
 
 
+def explosive_plays(plays):
+    rows = []
+    for p in plays:
+        if not p.get("expl"):
+            continue
+        rows.append({
+            "play": p.get("play") or "Play not tagged",
+            "gain": p.get("gnls"),
+            "dd": f"{p['dn']} & {int(p['dist']) if p['dist'] == int(p['dist']) else p['dist']}",
+            "front": p.get("front") or "Not tagged",
+            "cov": p.get("cov") or "Not tagged",
+            "zone": ZONE_NAMES.get(p.get("zone"), p.get("zone") or ""),
+            "type": p.get("rp"),
+        })
+    rows.sort(key=lambda r: (-(r["gain"] or 0), r["play"]))
+    return rows
+
+
+def success_plays(plays, min_calls=SUCCESS_MIN_CALLS):
+    rows = []
+    for row in _group_rows([p for p in plays if p.get("play")], "play"):
+        if row["n"] < min_calls or row["success"] is None:
+            continue
+        rows.append(row)
+    rows.sort(key=lambda r: (-(r["success"] or -1), -(r["ypp"] or -999), -r["n"]))
+    return rows
+
+
+def shot_locations(plays):
+    """Where explosive passes were thrown, using the tagged pass zone."""
+    tagged = [p for p in plays if p.get("pass_zone")]
+    shots = [p for p in tagged if p.get("expl") and p.get("rp") in ("Pass", "RPO")]
+    if not tagged:
+        return {"tagged": False, "rows": [], "shots": 0}
+    counts = Counter(p["pass_zone"] for p in shots)
+    rows = [{"zone": z, "n": n, "of": len(shots)} for z, n in counts.most_common()]
+    return {"tagged": True, "rows": rows, "shots": len(shots), "tagged_n": len(tagged)}
+
+
 def build_report(plays, load_info=None, matched=None, opp="", week="", date=""):
     load_info = load_info or {"raw_rows": len(plays), "loaded": len(plays), "skipped": 0, "skip_counts": {}}
     tags = tag_coverage(plays, matched)
-    situations = [situation_row([p for p in plays if fn(p)], label) for label, fn in DD_BUCKETS]
-    zones = [situation_row([p for p in plays if p["zone"] == z], ZONE_NAMES[z]) for z in ZONE_LIST]
+    pressure_ok = pressure_available(plays, matched)
+    tags["blitz"] = pressure_ok
+    situations = [situation_row([p for p in plays if fn(p)], label, pressure_ok) for label, fn in DD_BUCKETS]
+    zones = [situation_row([p for p in plays if p["zone"] == z], ZONE_NAMES[z], pressure_ok) for z in ZONE_LIST]
     hashes = []
     for h, label in (("L", "Left hash"), ("M", "Middle hash"), ("R", "Right hash")):
-        hashes.append(situation_row([p for p in plays if p["hash"] == h], label))
-    forms = [situation_row(g, name) for name, g in _named_groups(plays, "form")]
-    families = [situation_row(g, name) for name, g in _named_groups(plays, "family")]
-    pers = [situation_row(g, name) for name, g in _named_groups(plays, "pers")]
-    pers_fam = [situation_row(g, name) for name, g in _named_groups(plays, "pers_family")]
-    motion = [situation_row(g, name) for name, g in _named_groups(plays, "motion_bucket")]
+        hashes.append(situation_row([p for p in plays if p["hash"] == h], label, pressure_ok))
+    forms = [situation_row(g, name, pressure_ok) for name, g in _named_groups(plays, "form")]
+    families = [situation_row(g, name, pressure_ok) for name, g in _named_groups(plays, "family")]
+    pers = [situation_row(g, name, pressure_ok) for name, g in _named_groups(plays, "pers")]
+    pers_fam = [situation_row(g, name, pressure_ok) for name, g in _named_groups(plays, "pers_family")]
+    motion = [situation_row(g, name, pressure_ok) for name, g in _named_groups(plays, "motion_bucket")]
+    game_notes = []
+    if pressure_ok:
+        for name in games_without_blitz(plays):
+            game_notes.append(f"{name}: no blitzes are tagged in this game.")
     report = {
         "opp": opp or "Opponent",
         "week": week or "",
@@ -818,7 +965,9 @@ def build_report(plays, load_info=None, matched=None, opp="", week="", date=""):
         "tags": tags,
         "notes": missing_tag_notes(tags),
         "overview": summarize(plays),
-        "pressure": pressure_stats(plays),
+        "pressure": pressure_stats(plays, available=pressure_ok),
+        "pressure_ok": pressure_ok,
+        "game_notes": game_notes,
         "situations": situations,
         "zones": zones,
         "hashes": hashes,
@@ -836,12 +985,16 @@ def build_report(plays, load_info=None, matched=None, opp="", week="", date=""):
         "hurt_cov_form": _best_against(plays, "cov", "form"),
         "hurt_front_dir": _best_against([p for p in plays if p["rp"] == "Run"], "front", "dir"),
         "tells": predictability(plays),
-        "takeaways": takeaways(plays, tags),
-        "call_sheet": call_sheet_rows(plays, tags),
+        "takeaways": takeaways(plays, tags, pressure_ok),
+        "call_sheet": call_sheet_rows(plays, tags, pressure_ok),
+        "explosives": explosive_plays(plays),
+        "success_plays": success_plays(plays),
+        "shots": shot_locations(plays),
+        "pressure_note": "" if pressure_ok else NO_BLITZ_FILE,
         "short_field": {
-            "RZ": situation_row([p for p in plays if p["zone"] == "RZ"], "Red zone"),
-            "GL": situation_row([p for p in plays if p["zone"] == "GL"], "Goal line"),
-            "BZ": situation_row([p for p in plays if p["zone"] == "BZ"], "Backed up"),
+            "RZ": situation_row([p for p in plays if p["zone"] == "RZ"], "Red zone", pressure_ok),
+            "GL": situation_row([p for p in plays if p["zone"] == "GL"], "Goal line", pressure_ok),
+            "BZ": situation_row([p for p in plays if p["zone"] == "BZ"], "Backed up", pressure_ok),
         },
     }
     return report
@@ -935,26 +1088,36 @@ def _print_setup(ws, fit_height=0, freeze="A4", landscape=True):
     ws.sheet_view.showGridLines = False
     ws.freeze_panes = freeze
     ws.page_setup.horizontalCentered = True
-    ws.oddFooter.left.text = "Green = good for us as the offense    Red = warning"
+    ws.oddFooter.left.text = "Green = well above their normal    Red = well below their normal, or pressure well above it"
     ws.oddFooter.right.text = "Offensive IQ  ·  film of their defense vs other teams"
 
 
-def _prod_bg(row):
-    if not row or row.get("n", 0) < MIN_N or row.get("success") is None:
-        return CGRAY if row and 0 < row.get("n", 0) < MIN_N else None
-    if row["success"] >= 55 or (row.get("ypp") or 0) >= 6.5:
-        return CGOOD
-    if row["success"] <= 40 or (row.get("ypp") is not None and row["ypp"] <= 3.5):
-        return CBAD
-    return None
+def _vs_normal_yards(value, normal, n):
+    if n < MIN_N or value is None or normal is None:
+        return None, ""
+    diff = value - normal
+    if diff >= COLOR_YARD_GAP:
+        return CGOOD, "above their normal"
+    if diff <= -COLOR_YARD_GAP:
+        return CBAD, "below their normal"
+    return None, ""
 
 
-def _warn_bg(rate, n):
-    if n < MIN_N or rate is None:
-        return CGRAY if 0 < n < MIN_N else None
-    if rate >= 40:
-        return CBAD
-    return None
+def _vs_normal_rate(value, normal, n, higher_is_good=True):
+    if n < MIN_N or value is None or normal is None:
+        return None, ""
+    diff = value - normal
+    if abs(diff) < COLOR_RATE_GAP:
+        return None, ""
+    if higher_is_good:
+        return (CGOOD, "above their normal") if diff > 0 else (CBAD, "below their normal")
+    return (CBAD, "above their normal") if diff > 0 else (CGOOD, "below their normal")
+
+
+def _mark(text, note):
+    if not note or text in ("—", "", None):
+        return text
+    return f"{text} · {note}"
 
 
 def _hdr_row(ws, r, headers, bg=CB):
@@ -963,36 +1126,42 @@ def _hdr_row(ws, r, headers, bg=CB):
     ws.row_dimensions[r].height = 22
 
 
-def _sit_table(ws, r, rows, title):
+def _sit_table(ws, r, rows, title, normal=None):
     nc = 8
+    normal = normal or {}
     _banner(ws, r, title, nc, bg=CBl, sz=13, ht=22)
     r += 1
     _hdr_row(ws, r, ["Situation", "Snaps", "Front", "Coverage", "Pressure", "Yards / play", "Offense won the down", "Big plays"])
     r += 1
     for i, row in enumerate(rows):
         bg = CL if i % 2 == 0 else CW
-        prod = _prod_bg(row)
         pr = row.get("pressure") or {}
-        warn = _warn_bg(pr.get("rate_tagged"), pr.get("tagged") or 0)
-        small = "  · small sample" if row.get("n", 0) and row["n"] < MIN_N else ""
+        n = row.get("n", 0) or 0
+        small = "  · small sample" if n and n < MIN_N else ""
+        y_bg, y_note = _vs_normal_yards(row.get("ypp"), normal.get("ypp"), n)
+        s_bg, s_note = _vs_normal_rate(row.get("success"), normal.get("success"), n, True)
+        e_bg, e_note = _vs_normal_rate(row.get("explosive"), normal.get("explosive"), n, True)
+        p_bg, p_note = _vs_normal_rate(pr.get("rate_tagged"), normal.get("pressure"), pr.get("tagged") or 0, False)
+        ytxt = "—" if row.get("ypp") is None else row["ypp"]
+        stxt = "—" if row.get("success") is None else f"{row['success']}% ({row['won']} of {row['won_n']})"
+        etxt = "—" if row.get("explosive") is None else f"{row['explosive']}% ({row['big']} of {row['n']})"
         vals = [
             row["name"] + small,
-            row["n"],
-            row.get("front", "—"),
-            row.get("cov", "—"),
+            row["n"] if n else "No snaps",
+            row.get("front", "—") if n else "—",
+            row.get("cov", "—") if n else "—",
             pr.get("phrase", "—"),
-            "—" if row.get("ypp") is None else row["ypp"],
-            "—" if row.get("success") is None else f"{row['success']}% ({row['won']} of {row['won_n']})",
-            "—" if row.get("explosive") is None else f"{row['explosive']}% ({row['big']} of {row['n']})",
+            _mark(ytxt, y_note),
+            _mark(stxt, s_note),
+            _mark(etxt, e_note),
         ]
+        if p_note:
+            vals[4] = _mark(vals[4], p_note)
+        colors = {5: p_bg, 6: y_bg, 7: s_bg, 8: e_bg}
         for c, v in enumerate(vals, 1):
-            cell_bg = bg
-            if c in (6, 7, 8) and prod:
-                cell_bg = prod
-            if c == 5 and warn:
-                cell_bg = warn
-            _sc(ws, r, c, v, sz=10, bg=cell_bg, h="left" if c in (1, 3, 4, 5) else "center")
-        ws.row_dimensions[r].height = 24
+            cell_bg = colors.get(c) or bg
+            _sc(ws, r, c, v, sz=10, bg=cell_bg, h="left" if c in (1, 3, 4, 5, 6, 7, 8) else "center")
+        ws.row_dimensions[r].height = 28
         r += 1
     return r + 1
 
@@ -1003,6 +1172,12 @@ def build_excel(report) -> bytes:
     opp = report["opp"]
     week = report["week"]
     date = report["date"]
+    normal = {
+        "ypp": report["overview"].get("ypp"),
+        "success": report["overview"].get("success"),
+        "explosive": report["overview"].get("explosive"),
+        "pressure": report["pressure"].get("rate_tagged"),
+    }
 
     # 1. Summary
     ws = wb.active
@@ -1012,7 +1187,7 @@ def build_excel(report) -> bytes:
     _banner(ws, 1, f"OFFENSIVE IQ  ·  GAME PLAN SUMMARY  ·  {opp}", nc, sz=18, ht=32)
     meta = "  ·  ".join(x for x in [f"Week {week}" if week else "", date, f"{report['overview']['n']} snaps from other offenses"] if x)
     _note(ws, 2, meta + "   Start here. Print landscape.", nc, sz=11, ht=20, bg="FFEAF2F8")
-    _note(ws, 3, HOW_TO_READ, nc, sz=10, ht=78)
+    _note(ws, 3, HOW_TO_READ, nc, sz=10, ht=96)
     r = 4
     ov = report["overview"]
     pr = report["pressure"]
@@ -1022,7 +1197,7 @@ def build_excel(report) -> bytes:
         ("Rows skipped", f"{report['load'].get('skipped', 0)} of {report['load'].get('raw_rows', ov['n'])}"),
         ("Base front", top_phrase(plays, "front") if tags["front"] else "Tag DEF FRONT"),
         ("Base coverage", top_phrase(plays, "cov") if tags["coverage"] else "Tag COVERAGE"),
-        ("Pressure", pr["phrase"] if pr["tagged"] else "Tag BLITZ"),
+        ("Pressure", pr["phrase"] if report.get("pressure_ok") else "—"),
         ("Yards / play given up", "—" if ov["ypp"] is None else str(ov["ypp"])),
         ("Offense won the down", "—" if ov["success"] is None else f"{ov['success']}% ({ov['won']} of {ov['won_n']})"),
         ("Big plays given up", f"{ov['explosive']}% ({ov['big']} of {ov['n']})" if ov["n"] else "—"),
@@ -1039,10 +1214,18 @@ def build_excel(report) -> bytes:
     r += 5
     _banner(ws, r, "THINGS TO KNOW", nc, bg=CR, sz=13, ht=22)
     r += 1
-    takes = report["takeaways"] or ["Not enough tagged film to write takeaways."]
+    takes = report["takeaways"] or ["Not enough tagged film to list findings."]
     for t in takes:
-        _note(ws, r, t, nc, sz=12, ht=24, bg="FFFFF8E7")
+        _note(ws, r, t, nc, sz=12, ht=28, bg="FFFFF8E7")
         r += 1
+    if report.get("pressure_note"):
+        _note(ws, r, report["pressure_note"], nc, sz=11, ht=24, bg=CYEL)
+        r += 1
+    for note in report.get("game_notes") or []:
+        _note(ws, r, note, nc, sz=11, ht=22, bg=CYEL)
+        r += 1
+    _note(ws, r, COLOR_KEY, nc, sz=10, ht=40)
+    r += 1
     if report["notes"]:
         _banner(ws, r, "TAGGING NOTES", nc, bg=CBl, sz=13, ht=22)
         r += 1
@@ -1054,7 +1237,7 @@ def build_excel(report) -> bytes:
         _note(ws, r, "Skipped rows — " + "; ".join(bits), nc, sz=10, ht=28, bg=CYEL)
         r += 1
     r += 1
-    r = _sit_table(ws, r, [s for s in report["situations"] if s["n"]], "WHAT YOU WILL SEE BY DOWN AND DISTANCE")
+    r = _sit_table(ws, r, [s for s in report["situations"] if s["n"]], "WHAT YOU WILL SEE BY DOWN AND DISTANCE", normal)
     _print_setup(ws, fit_height=1, freeze="A4")
     ws.sheet_properties.tabColor = "0E7060"
     ws.page_setup.paperSize = ws.PAPERSIZE_TABLOID
@@ -1066,11 +1249,11 @@ def build_excel(report) -> bytes:
     r = 1
     _banner(ws, r, "SITUATIONS  ·  front, coverage, and pressure with counts", 8, sz=16, ht=30)
     r = 2
-    _note(ws, r, "Use this sheet for 1st & 10, 2nd down, and 3rd down. " + HOW_TO_READ, 8, ht=44)
+    _note(ws, r, "Use this sheet for 1st & 10, 2nd down, and 3rd down. " + COLOR_KEY, 8, ht=48)
     r = 4
-    r = _sit_table(ws, r, report["situations"], "DOWN AND DISTANCE")
-    r = _sit_table(ws, r, report["zones"], "FIELD SPOT")
-    r = _sit_table(ws, r, report["hashes"], "HASH")
+    r = _sit_table(ws, r, report["situations"], "DOWN AND DISTANCE", normal)
+    r = _sit_table(ws, r, report["zones"], "FIELD SPOT", normal)
+    r = _sit_table(ws, r, report["hashes"], "HASH", normal)
     _print_setup(ws, fit_height=0, freeze="A4")
     ws.sheet_properties.tabColor = "1A5276"
 
@@ -1078,24 +1261,24 @@ def build_excel(report) -> bytes:
     ws = wb.create_sheet("3. Formations")
     _widths(ws, [32, 12, 24, 24, 22, 14, 24, 18])
     _banner(ws, 1, "FORMATIONS, PERSONNEL, AND MOTION", 8, sz=16, ht=30)
-    _note(ws, 2, "Names are exactly what you tagged. A family row appears only when the tag itself says 2x2, trips, empty, or TE. Unfamiliar names are never guessed.", 8, ht=36)
+    _note(ws, 2, "Names are exactly what you tagged. A family row appears only when the tag itself says 2x2, trips, empty, or TE. Unfamiliar names are never guessed. " + COLOR_KEY, 8, ht=64)
     r = 4
     if report["families"]:
-        r = _sit_table(ws, r, report["families"], "TAGGED FAMILIES (only when the name says so)")
+        r = _sit_table(ws, r, report["families"], "TAGGED FAMILIES (only when the name says so)", normal)
     if report["forms"]:
-        r = _sit_table(ws, r, report["forms"], "EVERY FORMATION NAME YOU TAGGED")
+        r = _sit_table(ws, r, report["forms"], "EVERY FORMATION NAME YOU TAGGED", normal)
     else:
         _note(ws, r, "OFF FORM is not tagged. Formation reports need the names you use in Hudl.", 8)
         r += 2
     if report["pers"]:
-        r = _sit_table(ws, r, report["pers"], "PERSONNEL")
+        r = _sit_table(ws, r, report["pers"], "PERSONNEL", normal)
         if report["pers_fam"]:
-            r = _sit_table(ws, r, report["pers_fam"], "PERSONNEL FAMILIES")
+            r = _sit_table(ws, r, report["pers_fam"], "PERSONNEL FAMILIES", normal)
     else:
         _note(ws, r, "PERSONNEL is not tagged. This section needs that column.", 8)
         r += 2
     if tags["motion"]:
-        r = _sit_table(ws, r, report["motion"], "MOTION")
+        r = _sit_table(ws, r, report["motion"], "MOTION", normal)
     else:
         _note(ws, r, "MOTION is not tagged. This section needs that column. Blank is treated as not tagged, not as no motion.", 8)
     _print_setup(ws, fit_height=0, freeze="A4")
@@ -1106,33 +1289,36 @@ def build_excel(report) -> bytes:
     _widths(ws, [28, 12, 24, 24, 22, 14, 24, 18])
     _banner(ws, 1, "PRESSURE  ·  when and from where they bring it", 8, sz=16, ht=30)
     pr = report["pressure"]
-    if not pr["tagged"]:
-        _note(ws, 2, "BLITZ is not tagged. This sheet needs that column. PRESSURE also works. If blank means no pressure for your staff, tag 0 or No.", 8, ht=36)
+    if not report.get("pressure_ok"):
+        _note(ws, 2, NO_BLITZ_FILE + " Pressure rates are left out.", 8, ht=28)
     else:
-        extra = ""
-        if pr["untagged"]:
-            extra = (
-                f" {pr['untagged']} snaps are untagged. Tagged pressure rate: {pr['phrase']}. "
-                f"If your staff leaves BLITZ blank to mean no pressure, the rate is {pr['rate_blank_as_no']}% ({pr['pressed']} of {pr['n']})."
-            )
-        _note(ws, 2, f"Pressure on tagged snaps: {pr['phrase']}.{extra}", 8, ht=40)
+        extra = " ".join(report.get("game_notes") or [])
+        _note(ws, 2, f"Pressure: {pr['phrase']}. A blank BLITZ cell counts as no pressure. {extra} {COLOR_KEY}".strip(), 8, ht=56)
     r = 4
-    r = _sit_table(ws, r, report["situations"], "PRESSURE BY DOWN AND DISTANCE")
-    r = _sit_table(ws, r, report["zones"], "PRESSURE BY FIELD SPOT")
-    r = _sit_table(ws, r, report["hashes"], "PRESSURE BY HASH")
+    r = _sit_table(ws, r, report["situations"], "PRESSURE BY DOWN AND DISTANCE", normal)
+    r = _sit_table(ws, r, report["zones"], "PRESSURE BY FIELD SPOT", normal)
+    r = _sit_table(ws, r, report["hashes"], "PRESSURE BY HASH", normal)
     if report["forms"]:
-        r = _sit_table(ws, r, report["forms"], "PRESSURE BY FORMATION")
+        r = _sit_table(ws, r, report["forms"], "PRESSURE BY FORMATION", normal)
     if report["pressures"]:
         _banner(ws, r, "NAMED PRESSURES", 8, bg=CBl, sz=13, ht=22)
         r += 1
         _hdr_row(ws, r, ["Pressure", "Snaps", "Yards / play", "Offense won the down", "Big plays", "", "", ""])
         r += 1
         for row in report["pressures"]:
-            bg = _prod_bg(row) or CW
-            vals = [row["name"], row["n"], row["ypp"], f"{row['success']}% ({row['won']} of {row['won_n']})" if row["success"] is not None else "—",
-                    f"{row['explosive']}% ({row['big']} of {row['n']})", "", "", ""]
+            y_bg, y_note = _vs_normal_yards(row.get("ypp"), normal.get("ypp"), row["n"])
+            s_bg, s_note = _vs_normal_rate(row.get("success"), normal.get("success"), row["n"], True)
+            e_bg, e_note = _vs_normal_rate(row.get("explosive"), normal.get("explosive"), row["n"], True)
+            vals = [
+                row["name"], row["n"],
+                _mark(row["ypp"], y_note),
+                _mark(f"{row['success']}% ({row['won']} of {row['won_n']})" if row["success"] is not None else "—", s_note),
+                _mark(f"{row['explosive']}% ({row['big']} of {row['n']})", e_note),
+                "", "", "",
+            ]
+            colors = {3: y_bg, 4: s_bg, 5: e_bg}
             for c, v in enumerate(vals, 1):
-                _sc(ws, r, c, v, sz=10, bg=bg, h="left" if c == 1 else "center")
+                _sc(ws, r, c, v, sz=10, bg=colors.get(c) or CW, h="left" if c == 1 else "center")
             r += 1
     _print_setup(ws, fit_height=0, freeze="A4")
     ws.sheet_properties.tabColor = "4A235A"
@@ -1141,17 +1327,17 @@ def build_excel(report) -> bytes:
     ws = wb.create_sheet("5. Red Zone Goal Line")
     _widths(ws, [28, 12, 24, 24, 22, 14, 24, 18])
     _banner(ws, 1, "RED ZONE, GOAL LINE, AND BACKED UP", 8, sz=16, ht=30)
-    _note(ws, 2, "These are the spots where one bad series swings the game. Counts are on every line.", 8, ht=24)
+    _note(ws, 2, "Counts are on every line. " + COLOR_KEY, 8, ht=48)
     r = 4
-    r = _sit_table(ws, r, [report["short_field"]["RZ"], report["short_field"]["GL"], report["short_field"]["BZ"]], "SHORT FIELD LOOKS")
+    r = _sit_table(ws, r, [report["short_field"]["RZ"], report["short_field"]["GL"], report["short_field"]["BZ"]], "SHORT FIELD LOOKS", normal)
     for key, title in (("RZ", "RED ZONE BY DOWN"), ("GL", "GOAL LINE BY DOWN"), ("BZ", "BACKED UP BY DOWN")):
         rows = []
         for label, fn in DD_BUCKETS:
             lst = [p for p in plays if p["zone"] == key and fn(p)]
             if lst:
-                rows.append(situation_row(lst, label))
+                rows.append(situation_row(lst, label, report.get("pressure_ok", True)))
         if rows:
-            r = _sit_table(ws, r, rows, title)
+            r = _sit_table(ws, r, rows, title, normal)
     _print_setup(ws, fit_height=0, freeze="A4")
     ws.sheet_properties.tabColor = "C0392B"
 
@@ -1159,8 +1345,61 @@ def build_excel(report) -> bytes:
     ws = wb.create_sheet("6. What Hurt Them")
     _widths(ws, [22, 24, 12, 14, 24, 16, 28, 18])
     _banner(ws, 1, "WHAT HAS HURT THEM  ·  other offenses, not us", 8, sz=16, ht=30)
-    _note(ws, 2, "Green means those other offenses gained yards. This is not proof the same call will work for us. Need OFF PLAY, OFF FORM, or PLAY DIR plus the defensive tag.", 8, ht=36)
+    _note(ws, 2, "Facts from other offenses on this film. " + COLOR_KEY, 8, ht=48)
     r = 4
+    _banner(ws, r, "EXPLOSIVE PLAYS THIS DEFENSE ALLOWED", 8, bg=CTe, sz=13, ht=22)
+    r += 1
+    _hdr_row(ws, r, ["Play", "Gain", "Down & distance", "Front", "Coverage", "Field position", "Type", ""])
+    r += 1
+    if report["explosives"]:
+        for item in report["explosives"]:
+            vals = [item["play"], item["gain"], item["dd"], item["front"], item["cov"], item["zone"], item["type"], ""]
+            for c, v in enumerate(vals, 1):
+                _sc(ws, r, c, v, sz=10, bg=CW, h="left" if c in (1, 4, 5, 6) else "center")
+            r += 1
+    else:
+        _note(ws, r, "No explosive plays in this file. A big play is a 10+ yard run or a 15+ yard pass.", 8)
+        r += 2
+    r += 1
+    _banner(ws, r, "PLAYS WITH THE HIGHEST SUCCESS RATE  ·  4 OR MORE CALLS", 8, bg=CTe, sz=13, ht=22)
+    r += 1
+    _hdr_row(ws, r, ["Play", "Calls", "Offense won the down", "Yards / play", "Big plays", "", "", ""])
+    r += 1
+    if report["success_plays"]:
+        for row in report["success_plays"]:
+            s_bg, s_note = _vs_normal_rate(row.get("success"), normal.get("success"), row["n"], True)
+            vals = [
+                row["name"], row["n"],
+                _mark(f"{row['success']}% ({row['won']} of {row['won_n']})", s_note),
+                row["ypp"],
+                f"{row['explosive']}% ({row['big']} of {row['n']})",
+                "", "", "",
+            ]
+            for c, v in enumerate(vals, 1):
+                _sc(ws, r, c, v, sz=10, bg=s_bg or CW, h="left" if c in (1, 3) else "center")
+            r += 1
+    else:
+        _note(ws, r, "No play was called 4 or more times. Tag OFF PLAY to fill this list.", 8)
+        r += 2
+    r += 1
+    _banner(ws, r, "WHERE EXPLOSIVE PASSES WERE THROWN", 8, bg=CTe, sz=13, ht=22)
+    r += 1
+    shots = report["shots"]
+    if not shots.get("tagged"):
+        _note(ws, r, "PASS ZONE is not tagged. This list needs that column.", 8)
+        r += 2
+    elif not shots["rows"]:
+        _note(ws, r, f"PASS ZONE was tagged on {shots.get('tagged_n', 0)} snaps. No explosive pass had a pass zone.", 8)
+        r += 2
+    else:
+        _hdr_row(ws, r, ["Pass zone", "Explosive passes", "Share of explosive passes", "", "", "", "", ""])
+        r += 1
+        for item in shots["rows"]:
+            vals = [item["zone"], item["n"], f"{item['n']} of {item['of']}", "", "", "", "", ""]
+            for c, v in enumerate(vals, 1):
+                _sc(ws, r, c, v, sz=10, bg=CW, h="left" if c == 1 else "center")
+            r += 1
+        r += 1
 
     def write_hurt(r, blocks, title, item_label):
         _banner(ws, r, title, 8, bg=CTe, sz=13, ht=22)
@@ -1171,15 +1410,16 @@ def build_excel(report) -> bytes:
         for block in blocks:
             for item in block["best"]:
                 wrote = True
-                fake = {"n": item["n"], "success": item["success"], "ypp": item["ypp"]}
-                bg = _prod_bg(fake) or CW
-                note = "Small sample" if item["n"] < MIN_N else "Other offenses on this film"
+                y_bg, y_note = _vs_normal_yards(item.get("ypp"), normal.get("ypp"), item["n"])
+                bg = y_bg or CW
+                note = "Small sample" if item["n"] < MIN_N else (y_note or "Near their normal")
                 vals = [
                     block["look"], item["item"], item["n"], item["ypp"],
                     f"{item['success']}% ({item['won']} of {item['won_n']})" if item["success"] is not None else "—",
                     f"{item['explosive']}% ({item['big']} of {item['n']})",
                     note, "",
                 ]
+                vals[3] = _mark(item["ypp"], y_note)
                 for c, v in enumerate(vals, 1):
                     _sc(ws, r, c, v, sz=10, bg=bg, h="left" if c in (1, 2, 7) else "center")
                 r += 1
@@ -1206,11 +1446,11 @@ def build_excel(report) -> bytes:
     r += 1
     if report["tells"]:
         for t in report["tells"]:
-            _sc(ws, r, 1, t["phrase"], sz=12, bg=CBAD, h="left")
-            _sc(ws, r, 2, t["call"], sz=11, bg=CBAD, h="left")
-            _sc(ws, r, 3, f"{t['top_n']} of {t['n']}", sz=11, bg=CBAD)
+            _sc(ws, r, 1, t["phrase"], sz=12, bg=CW, h="left")
+            _sc(ws, r, 2, t["call"], sz=11, bg=CW, h="left")
+            _sc(ws, r, 3, f"{t['top_n']} of {t['n']}", sz=11, bg=CW)
             for c in range(4, 9):
-                _sc(ws, r, c, "", bg=CBAD)
+                _sc(ws, r, c, "", bg=CW)
             ws.row_dimensions[r].height = 24
             r += 1
     else:
@@ -1220,24 +1460,32 @@ def build_excel(report) -> bytes:
 
     # 8. Call sheet
     ws = wb.create_sheet("8. OC Call Sheet")
-    _widths(ws, [24, 10, 42, 28, 28, 22, 22, 22])
-    _banner(ws, 1, "OC CALL SHEET  ·  they show this  ·  yellow is your call", 8, sz=16, ht=30)
-    _note(ws, 2, "Left side is from this film. Yellow boxes are blank on purpose. Any idea is labeled. Film ideas are not proof a play will work for us. General ideas are not findings from this film.", 8, ht=36)
+    _widths(ws, [20, 8, 22, 22, 20, 24, 24, 22])
+    _banner(ws, 1, "OC CALL SHEET  ·  facts from film  ·  yellow is your call", 8, sz=16, ht=28)
+    _note(ws, 2, "Left side is what this defense showed, with counts. Yellow boxes are blank for your run calls, pass calls, and notes. Print landscape on letter paper.", 8, ht=28)
     r = 4
-    _hdr_row(ws, r, ["Situation", "Snaps", "What they tend to show", "Idea from this film", "General idea", "Your run", "Your pass", "Your note"])
+    _hdr_row(ws, r, ["Situation", "Snaps", "Top front", "Top coverage", "Pressure", "Your run calls", "Your pass calls", "Notes"])
     r += 1
     for row in report["call_sheet"]:
-        _sc(ws, r, 1, row["name"], bold=True, sz=10, fc=CW, bg=CTe, h="left")
-        _sc(ws, r, 2, row["n"] if row["n"] else "", sz=10, bg=CL)
-        _sc(ws, r, 3, row["they_show"], sz=9, bg=CL, h="left")
-        _sc(ws, r, 4, row["idea"], sz=9, bg="FFEAF2F8", h="left")
-        _sc(ws, r, 5, row["general"], sz=9, bg="FFFFF8E7", h="left")
+        _sc(ws, r, 1, row["name"], bold=True, sz=12, fc=CW, bg=CTe, h="left")
+        _sc(ws, r, 2, row["n"] if row["n"] != "" else "", sz=12, bg=CL)
+        _sc(ws, r, 3, row.get("front", ""), sz=11, bg=CL, h="left")
+        _sc(ws, r, 4, row.get("cov", ""), sz=11, bg=CL, h="left")
+        _sc(ws, r, 5, row.get("pressure", ""), sz=11, bg=CL, h="left")
         for c in range(6, 9):
-            _sc(ws, r, c, "", bg=CYEL)
-        ws.row_dimensions[r].height = 62
+            _sc(ws, r, c, "", bg=CYEL, sz=12)
+        ws.row_dimensions[r].height = 36
         r += 1
     _print_setup(ws, fit_height=1, freeze="A5")
+    ws.page_setup.paperSize = ws.PAPERSIZE_LETTER
+    ws.page_setup.orientation = "landscape"
+    ws.page_margins.left = 0.4
+    ws.page_margins.right = 0.4
+    ws.page_margins.top = 0.4
+    ws.page_margins.bottom = 0.4
     ws.sheet_properties.tabColor = "0E7060"
+    ws.oddHeader.left.text = "Offensive IQ call sheet"
+    ws.print_title_rows = "1:4"
 
     # 9. Film log
     ws = wb.create_sheet("9. Film Log")
@@ -1263,7 +1511,7 @@ def build_excel(report) -> bytes:
     ws = wb.create_sheet("10. How to Read")
     _widths(ws, [36, 70, 20, 20, 20, 20, 20, 20])
     _banner(ws, 1, "HOW TO READ THIS AND WHERE THE OLD TABS WENT", 8, sz=16, ht=30)
-    _note(ws, 2, HOW_TO_READ, 8, ht=56)
+    _note(ws, 2, HOW_TO_READ, 8, ht=84)
     r = 4
     _hdr_row(ws, r, ["Old tab", "Where it lives now", "", "", "", "", "", ""])
     r += 1
@@ -1298,7 +1546,7 @@ def build_excel(report) -> bytes:
         ("Personnel and motion", "PERSONNEL, MOTION"),
         ("What hurt them", "OFF PLAY, PLAY DIR"),
         ("Nice to have", "HASH, QTR, RESULT, GAP, PASS ZONE, PROTECTION"),
-        ("Pressure blanks", "If blank means no pressure, tag 0 or No. A blank is treated as not tagged."),
+        ("Pressure blanks", "A blank BLITZ cell, No, No Blitz, None, and 0 all count as no pressure."),
         ("Play type", "Run or Pass. Play action and screen count as pass. RPO is kept as RPO. Punts and kicks are skipped and counted."),
     ]
     for a, b in tags_needed:
@@ -1351,9 +1599,27 @@ def build_html(report) -> str:
 
     tells = "".join(f"<li>{esc(t['phrase'])}</li>" for t in report["tells"]) or "<li>No look showed up 6 of 10 times on 8 or more snaps.</li>"
     calls = "".join(
-        f"<tr><td>{esc(r['name'])}</td><td>{r['n'] or ''}</td><td>{esc(r['they_show'])}</td><td>{esc(r['idea'])}</td><td>{esc(r['general'])}</td></tr>"
+        f"<tr><td>{esc(r['name'])}</td><td>{esc(r['n'])}</td><td>{esc(r.get('front',''))}</td><td>{esc(r.get('cov',''))}</td><td>{esc(r.get('pressure',''))}</td><td></td><td></td><td></td></tr>"
         for r in report["call_sheet"]
     )
+    expl = "".join(
+        f"<tr><td>{esc(e['play'])}</td><td>{esc(e['gain'])}</td><td>{esc(e['dd'])}</td><td>{esc(e['front'])}</td><td>{esc(e['cov'])}</td><td>{esc(e['zone'])}</td></tr>"
+        for e in report.get("explosives") or []
+    ) or "<tr><td colspan='6'>No explosive plays in this file.</td></tr>"
+    succ_plays = "".join(
+        f"<tr><td>{esc(r['name'])}</td><td>{r['n']}</td><td>{r['success']}% ({r['won']} of {r['won_n']})</td><td>{r['ypp']}</td></tr>"
+        for r in report.get("success_plays") or []
+    ) or "<tr><td colspan='4'>No play was called 4 or more times.</td></tr>"
+    shots = report.get("shots") or {}
+    if not shots.get("tagged"):
+        shot_html = "<p>PASS ZONE is not tagged. This list needs that column.</p>"
+    elif not shots.get("rows"):
+        shot_html = "<p>No explosive pass had a pass zone.</p>"
+    else:
+        shot_html = "<table><tr><th>Pass zone</th><th>Explosive passes</th></tr>" + "".join(
+            f"<tr><td>{esc(s['zone'])}</td><td>{s['n']} of {s['of']}</td></tr>" for s in shots["rows"]
+        ) + "</table>"
+    pressure_note = f"<p>{esc(report.get('pressure_note'))}</p>" if report.get("pressure_note") else ""
     forms = sit_rows(report["forms"]) or "<tr><td colspan='7'>Tag OFF FORM to fill this section.</td></tr>"
 
     return f"""<!DOCTYPE html>
@@ -1383,10 +1649,12 @@ th{{background:#16213e;color:#fff;}}
   <div class="card"><div class="lbl">Snaps used</div><div class="val">{ov['n']}</div></div>
   <div class="card"><div class="lbl">Base front</div><div class="val">{esc(top_phrase(report['plays'], 'front') if tags['front'] else 'Tag DEF FRONT')}</div></div>
   <div class="card"><div class="lbl">Base coverage</div><div class="val">{esc(top_phrase(report['plays'], 'cov') if tags['coverage'] else 'Tag COVERAGE')}</div></div>
-  <div class="card"><div class="lbl">Pressure</div><div class="val">{esc(pr['phrase'] if pr['tagged'] else 'Tag BLITZ')}</div></div>
+  <div class="card"><div class="lbl">Pressure</div><div class="val">{esc(pr['phrase'] if report.get('pressure_ok') else '—')}</div></div>
 </div>
-<h2>Things to know</h2>
+<h2>Findings farthest from their normal</h2>
 <ul>{takes}</ul>
+{pressure_note}
+{''.join(f"<p>{esc(n)}</p>" for n in (report.get('game_notes') or []))}
 {skip}
 {"<h2>Tagging notes</h2><ul>" + notes + "</ul>" if notes else ""}
 <h2>Situations</h2>
@@ -1398,12 +1666,21 @@ th{{background:#16213e;color:#fff;}}
 <h2>Red zone, goal line, backed up</h2>
 <table><tr><th>Spot</th><th>Snaps</th><th>Front</th><th>Coverage</th><th>Pressure</th><th>Yards / play</th><th>Offense won the down</th></tr>
 {sit_rows([report['short_field']['RZ'], report['short_field']['GL'], report['short_field']['BZ']])}</table>
+<h2>Explosive plays this defense allowed</h2>
+<table><tr><th>Play</th><th>Gain</th><th>Down &amp; distance</th><th>Front</th><th>Coverage</th><th>Field position</th></tr>
+{expl}</table>
+<h2>Plays with the highest success rate</h2>
+<p>Listed only when the play was called 4 or more times.</p>
+<table><tr><th>Play</th><th>Calls</th><th>Offense won the down</th><th>Yards / play</th></tr>
+{succ_plays}</table>
+<h2>Where explosive passes were thrown</h2>
+{shot_html}
 <h2>Predictable looks</h2>
 <ul>{tells}</ul>
-<h2>Call sheet starter</h2>
-<table><tr><th>Situation</th><th>Snaps</th><th>What they tend to show</th><th>Idea from this film</th><th>General idea</th></tr>
+<h2>Call sheet</h2>
+<table><tr><th>Situation</th><th>Snaps</th><th>Top front</th><th>Top coverage</th><th>Pressure</th><th>Your run calls</th><th>Your pass calls</th><th>Notes</th></tr>
 {calls}</table>
-<p class="meta">Green in the workbook means this defense gave up yards. Red is a warning. Yards belong to the other offenses on this film.</p>
+<p class="meta">{esc(COLOR_KEY)} Yards belong to the other offenses on this film.</p>
 </div></body></html>"""
 
 
@@ -1518,18 +1795,20 @@ def build_pptx(report, primary_hex="#1A5276", accent_hex="#C9A227"):
         ("SNAPS", str(ov["n"])),
         ("BASE FRONT", top_phrase(report["plays"], "front") if tags["front"] else "Tag DEF FRONT"),
         ("BASE COVERAGE", top_phrase(report["plays"], "cov") if tags["coverage"] else "Tag COVERAGE"),
-        ("PRESSURE", pr["phrase"] if pr["tagged"] else "Tag BLITZ"),
+        ("PRESSURE", pr["phrase"] if report.get("pressure_ok") else "—"),
     ]
     for i, (lbl, val) in enumerate(facts):
         x = Inches(0.5 + i * 3.2)
         _p_text(s, x, Inches(1.1), Inches(3.0), Inches(0.3), lbl, 12, P_DGRAY, bold=True)
         _p_text(s, x, Inches(1.4), Inches(3.0), Inches(0.8), val, 16, P_BLACK, bold=True)
     y = Inches(2.4)
-    _p_text(s, Inches(0.5), y, Inches(12), Inches(0.4), "THINGS TO KNOW", 18, P_RED, bold=True)
+    _p_text(s, Inches(0.5), y, Inches(12), Inches(0.4), "FINDINGS FARTHEST FROM THEIR NORMAL", 18, P_RED, bold=True)
     y = Inches(2.9)
     for t in report["takeaways"][:5]:
-        _p_text(s, Inches(0.6), y, Inches(12), Inches(0.55), t, 16, P_BLACK)
+        _p_text(s, Inches(0.6), y, Inches(12), Inches(0.55), t, 14, P_BLACK)
         y += Inches(0.55)
+    if report.get("pressure_note"):
+        _p_text(s, Inches(0.5), Inches(6.35), Inches(12), Inches(0.5), report["pressure_note"], 11, P_DGRAY, italic=True)
     _p_text(s, Inches(0.5), Inches(6.9), Inches(12), Inches(0.35), HOW_TO_READ[:180] + "…", 10, P_DGRAY, italic=True)
 
     def table_slide(title, rows, headers):
@@ -1603,15 +1882,45 @@ def build_pptx(report, primary_hex="#1A5276", accent_hex="#C9A227"):
     _p_text(s, Inches(0.5), Inches(6.9), Inches(12), Inches(0.3),
             "Example wording: 3rd & long (7+): Cover 3, 8 of 10 times.", 11, P_DGRAY, italic=True)
 
+    hurt_rows = []
+    for row in (report.get("success_plays") or [])[:8]:
+        hurt_rows.append([
+            row["name"],
+            str(row["n"]),
+            f"{row['success']}% ({row['won']} of {row['won_n']})",
+            str(row["ypp"]),
+        ])
+    table_slide("HIGHEST SUCCESS RATE PLAYS", hurt_rows, ["Play", "Calls", "Offense won the down", "Yards / play"])
+
+    s = _p_slide(prs)
+    _p_text(s, Inches(0.5), Inches(0.3), Inches(12), Inches(0.5), "EXPLOSIVE PLAYS ALLOWED", 28, PRIMARY, bold=True, font="Cambria")
+    y = Inches(1.0)
+    explosives = report.get("explosives") or []
+    _p_text(s, Inches(0.5), y, Inches(12), Inches(0.4), f"{len(explosives)} explosive plays on this film.", 16, P_BLACK, bold=True)
+    y = Inches(1.5)
+    for item in explosives[:8]:
+        line = f"{item['play']}: {item['gain']} yards, {item['dd']}, {item['front']}, {item['cov']}, {item['zone']}"
+        _p_text(s, Inches(0.6), y, Inches(12), Inches(0.45), line[:150], 14, P_BLACK)
+        y += Inches(0.45)
+    shots = report.get("shots") or {}
+    if shots.get("tagged") and shots.get("rows"):
+        zones = ", ".join(f"zone {s['zone']} ({s['n']} of {s['of']})" for s in shots["rows"][:6])
+        _p_text(s, Inches(0.5), Inches(6.5), Inches(12), Inches(0.5), "Explosive pass zones: " + zones, 13, P_DGRAY)
+    elif not shots.get("tagged"):
+        _p_text(s, Inches(0.5), Inches(6.5), Inches(12), Inches(0.4), "PASS ZONE is not tagged.", 13, P_DGRAY, italic=True)
+
     s = _p_slide(prs, PRIMARY)
-    _p_text(s, Inches(0.5), Inches(0.3), Inches(12), Inches(0.5), "CALL SHEET STARTER", 28, ACCENT_ON_PRIMARY, bold=True, font="Cambria")
+    _p_text(s, Inches(0.5), Inches(0.3), Inches(12), Inches(0.5), "CALL SHEET FACTS", 28, ACCENT_ON_PRIMARY, bold=True, font="Cambria")
     y = Inches(1.0)
     for row in report["call_sheet"][:8]:
-        line = f"{row['name']}: {row['they_show']}"
-        _p_text(s, Inches(0.6), y, Inches(12), Inches(0.55), line[:140], 14, ON_PRIMARY)
-        y += Inches(0.55)
+        if row.get("blank"):
+            line = row["name"]
+        else:
+            line = f"{row['name']}: {row['n']} snaps; {row.get('front','')}; {row.get('cov','')}; {row.get('pressure','')}"
+        _p_text(s, Inches(0.6), y, Inches(12), Inches(0.5), line[:150], 14, ON_PRIMARY)
+        y += Inches(0.5)
     _p_text(s, Inches(0.5), Inches(6.8), Inches(12), Inches(0.4),
-            "Fill in your own calls. Film ideas are not proof a play will work for us.", 12, ACCENT_ON_PRIMARY, italic=True)
+            "The Excel call sheet has blank space for your own calls.", 12, ACCENT_ON_PRIMARY, italic=True)
 
     buf = io.BytesIO()
     prs.save(buf)
