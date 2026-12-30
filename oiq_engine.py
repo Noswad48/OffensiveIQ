@@ -112,7 +112,7 @@ CALL_SHEET_ROWS = [
     ("Red zone", lambda p: p["zone"] == "RZ"),
     ("Goal line", lambda p: p["zone"] == "GL"),
     ("Backed up", lambda p: p["zone"] == "BZ"),
-    ("Shot plays", lambda p: p.get("rp") in ("Pass", "RPO") and (p.get("gnls") or 0) >= 15),
+    ("Big pass plays (15+)", lambda p: p.get("rp") in ("Pass", "RPO") and (p.get("gnls") or 0) >= 15),
     ("Versus pressure", lambda p: p.get("blitzed") is True),
 ]
 
@@ -120,7 +120,8 @@ HOW_TO_READ = (
     "How to read this: this film is the next opponent's defense playing other teams. "
     "Yards and success belong to those other offenses, not to us. "
     "Offense won the down means a run or pass gained enough to stay on schedule: "
-    "40% of the distance on 1st down, 60% of the distance on 2nd down, and all of it on 3rd or 4th. "
+    "A first down always counts as a won down. Otherwise the offense won the down with 40% of the distance on 1st down, 60% on 2nd down, and all of it on 3rd or 4th. "
+    "Inside the 10, distance is the yards to go, or the yards to the goal line if that is shorter. "
     "A touchdown always counts. A big play is a 10+ yard run or a 15+ yard pass. "
     "Every percentage shows its count. Fewer than 8 snaps is a small sample. "
     "A blank BLITZ cell counts as no pressure, the same as No, No Blitz, None, or 0. "
@@ -129,7 +130,8 @@ HOW_TO_READ = (
 
 OFFENSE_WON_HELP = (
     "Offense won the down means a run or pass gained enough yardage to stay on schedule: "
-    "40% of the distance on 1st down, 60% of the distance on 2nd down, and all of it on 3rd or 4th. "
+    "A first down always counts as a won down. Otherwise: 40% of the distance on 1st down, 60% on 2nd down, and all of it on 3rd or 4th. "
+    "Inside the 10, distance is the yards to go, or the yards to the goal line if that is shorter. "
     "A touchdown always counts."
 )
 
@@ -287,9 +289,9 @@ def get_zone(y):
 
 
 def is_success(dn, dist, gain, zone, yard_ln, is_td):
-    """Success = TD (auto), or gained enough yards for the down.
-    Goal line/inside 10: measure yards needed to reach end zone.
-    Else: 1st >=40%, 2nd >=60%, 3rd/4th = convert (100%)."""
+    """A first down always counts. A touchdown always counts.
+    Inside the 10, distance is min(DIST, yards to the goal line).
+    Otherwise: 1st >=40%, 2nd >=60%, 3rd/4th = convert (100%)."""
     if is_td:
         return True
     try:
@@ -302,11 +304,13 @@ def is_success(dn, dist, gain, zone, yard_ln, is_td):
         try:
             to_goal = parse_yard_line(yard_ln)
             if to_goal is not None and to_goal > 0:
-                dist = to_goal
+                dist = min(dist, to_goal) if dist > 0 else to_goal
         except Exception:
             pass
     if dist <= 0:
         dist = 10
+    if gain >= dist:
+        return True
     if dn == 1:
         return gain >= 0.40 * dist
     if dn == 2:
@@ -767,11 +771,12 @@ def rank_findings(plays, tags, pressure_ok=True):
     findings = []
     seen = set()
 
-    def add(key, score, text, priority=1):
+    def add(key, score, text, priority=1, snaps=None):
         if key in seen:
             return
         seen.add(key)
-        findings.append((priority, score, text))
+        snap_ids = frozenset(id(p) for p in (snaps or []))
+        findings.append((priority, score, text, snap_ids))
 
     for label, lst in _finding_groups(plays):
         n = len(lst)
@@ -787,6 +792,7 @@ def rank_findings(plays, tags, pressure_ok=True):
                     f"{label}: pressure on {pr['pressed']} of {n} snaps ({pr['rate_tagged']}%). "
                     f"Their overall pressure: {overall_pr['pressed']} of {overall_pr['n']} ({overall_pr['rate_tagged']}%).",
                     0,
+                    lst,
                 )
         if tags["coverage"]:
             top = top_counts(lst, "cov", 1)
@@ -800,6 +806,7 @@ def rank_findings(plays, tags, pressure_ok=True):
                         f"{label}: {top[0]['v']}, {top[0]['n']} of {top[0]['of']}. "
                         f"Overall {top[0]['v']}: {sum(1 for p in plays if p.get('cov') == top[0]['v'])} of {len(_filled(plays, 'cov'))}.",
                         0,
+                        lst,
                     )
         if tags["front"]:
             top = top_counts(lst, "front", 1)
@@ -815,6 +822,7 @@ def rank_findings(plays, tags, pressure_ok=True):
                         f"{label}: {top[0]['v']}, {top[0]['n']} of {top[0]['of']}. "
                         f"Overall {top[0]['v']}: {overall_n} of {len(_filled(plays, 'front'))}.",
                         3 if str(label).lower().startswith("goal line") and "goal" in str(top[0]["v"]).lower() else 2,
+                        lst,
                     )
         row = summarize(lst)
         if row["ypp"] is not None and overall["ypp"] is not None and abs(row["ypp"] - overall["ypp"]) >= COLOR_YARD_GAP:
@@ -823,6 +831,8 @@ def rank_findings(plays, tags, pressure_ok=True):
                 abs(row["ypp"] - overall["ypp"]) * 10 * (n ** 0.5),
                 f"{label}: other offenses gained {row['ypp']} yards a play on {n} snaps. "
                 f"Their overall: {overall['ypp']} yards a play on {overall['n']} snaps.",
+                1,
+                lst,
             )
         if row["success"] is not None and overall["success"] is not None and abs(row["success"] - overall["success"]) >= COLOR_RATE_GAP:
             add(
@@ -830,6 +840,8 @@ def rank_findings(plays, tags, pressure_ok=True):
                 abs(row["success"] - overall["success"]) * (row["won_n"] ** 0.5),
                 f"{label}: offense won the down on {row['won']} of {row['won_n']} snaps ({row['success']}%). "
                 f"Their overall: {overall['won']} of {overall['won_n']} ({overall['success']}%).",
+                1,
+                lst,
             )
 
     # Coverage and front looks, compared with the same defense's overall yards.
@@ -845,10 +857,21 @@ def rank_findings(plays, tags, pressure_ok=True):
                     abs(row["ypp"] - overall["ypp"]) * 10 * (row["n"] ** 0.5),
                     f"{row['name']}: other offenses gained {row['ypp']} yards a play on {row['n']} snaps. "
                     f"Their overall: {overall['ypp']} yards a play on {overall['n']} snaps.",
+                    1,
+                    [p for p in plays if p.get(key) == row["name"]],
                 )
 
     findings.sort(key=lambda item: (item[0], -item[1]))
-    lines = [text for _, _, text in findings[:6]]
+    lines = []
+    used_snaps = []
+    for _, _, text, snap_ids in findings:
+        if snap_ids and snap_ids in used_snaps:
+            continue
+        if snap_ids:
+            used_snaps.append(snap_ids)
+        lines.append(text)
+        if len(lines) == 6:
+            break
     if not lines:
         lines.append("No spot with 8 or more snaps sat far from their overall numbers.")
     # Base front and coverage stay in Who they are. Do not repeat them here.
@@ -1466,7 +1489,7 @@ def build_excel(report) -> bytes:
     ws = wb.create_sheet("8. OC Call Sheet")
     _widths(ws, [20, 8, 22, 22, 20, 24, 24, 22])
     _banner(ws, 1, "OC CALL SHEET  ·  facts from film  ·  yellow is your call", 8, sz=16, ht=28)
-    _note(ws, 2, "Left side is what this defense showed, with counts. Yellow boxes are blank for your run calls, pass calls, and notes. Shot plays are passes and RPOs that gained 15 or more yards. Print landscape on letter paper.", 8, ht=36)
+    _note(ws, 2, "Left side is what this defense showed, with counts. Yellow boxes are blank for your run calls, pass calls, and notes. Big pass plays (15+) are passes and RPOs that gained 15 or more yards. Print landscape on letter paper.", 8, ht=36)
     r = 4
     _hdr_row(ws, r, ["Situation", "Snaps", "Top front", "Top coverage", "Pressure", "Your run calls", "Your pass calls", "Notes"])
     r += 1

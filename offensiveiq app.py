@@ -361,7 +361,8 @@ if uploaded and st.button("⚡ RUN ANALYSIS"):
                 st.caption(
                     "This film is their defense playing other teams. Yards belong to those other offenses, not to us. "
                     "Offense won the down means a run or pass gained enough to stay on schedule: "
-                    "40% of the distance on 1st down, 60% of the distance on 2nd down, and all of it on 3rd or 4th. A touchdown always counts."
+                    "A first down always counts as a won down. Otherwise: 40% of the distance on 1st down, 60% on 2nd down, and all of it on 3rd or 4th. "
+                    "Inside the 10, distance is the yards to go, or the yards to the goal line if that is shorter. A touchdown always counts."
                 )
 
                 cards = [

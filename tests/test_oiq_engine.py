@@ -48,6 +48,11 @@ def test_success_formula_matches_existing_rules():
     assert oiq.is_success(1, 10, 0, "GL", 4, True) is True
     # Goal line uses yards to the end zone, not the listed distance.
     assert oiq.is_success(3, 8, 4, "GL", 4, False) is True
+    assert oiq.is_success(2, 2, 4, "GL", 8, False) is True
+    assert oiq.is_success(3, 1, 1, "GL", 5, False) is True
+    assert oiq.is_success(2, 10, 2, "GL", 4, False) is False
+    assert oiq.is_success(2, 10, 3, "GL", 4, False) is True
+    assert oiq.is_success(1, 10, 4, "GL", 8, False) is True
 
 
 def test_blitz_blank_and_no_tags_mean_no_pressure():
@@ -331,8 +336,25 @@ def test_shot_plays_are_explosive_passes_not_every_long_yardage_snap():
         _row(**{"PLAY TYPE": "Pass", "GN/LS": 8, "DIST": 10, "YARD LN": -30}),
     ]
     report = oiq.analyze_dataframe(pd.DataFrame(rows), "Lincoln", "5", "")
-    shot = [r for r in report["call_sheet"] if r["name"] == "Shot plays"][0]
+    shot = [r for r in report["call_sheet"] if r["name"] == "Big pass plays (15+)"][0]
     assert shot["n"] == 1
+
+
+def test_findings_drop_the_same_snaps_and_fill_the_next_slot():
+    rows = []
+    for i in range(51):
+        rows.append(_row(
+            COVERAGE="Cover 1" if i < 36 else "Cover 3",
+            PERSONNEL="12",
+            **{"OFF FORM": "Ace TE", "YARD LN": -30},
+        ))
+    for i in range(20):
+        rows.append(_row(COVERAGE="Cover 3", PERSONNEL="11", **{"OFF FORM": "2x2", "YARD LN": -30}))
+    report = oiq.analyze_dataframe(pd.DataFrame(rows), "Lincoln", "5", "")
+    texts = report["takeaways"]
+    ace = [t for t in texts if t.startswith("Ace TE:") and "Cover 1" in t]
+    tight = [t for t in texts if t.startswith("Tight end set:") and "Cover 1" in t]
+    assert len(ace) + len(tight) == 1
 
 
 def test_down_distance_pressure_is_not_divided_by_all_plays():
