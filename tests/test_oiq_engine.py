@@ -1,0 +1,194 @@
+"""Calculation tests for Offensive IQ."""
+import io
+
+import pandas as pd
+import pytest
+
+import oiq_engine as oiq
+
+
+def _row(**kwargs):
+    base = {
+        "DN": 1,
+        "DIST": 10,
+        "HASH": "L",
+        "YARD LN": -35,
+        "OFF FORM": "2x2",
+        "OFF PLAY": "Inside Zone",
+        "PLAY TYPE": "Run",
+        "PLAY DIR": "L",
+        "GN/LS": 4,
+        "RESULT": "Rush",
+        "DEF FRONT": "4-3 Over",
+        "COVERAGE": "Cover 3",
+        "BLITZ": "0",
+        "QTR": 1,
+        "PERSONNEL": "11",
+        "MOTION": "",
+        "GAP": "A",
+        "PASS ZONE": "",
+        "PROTECTION": "",
+    }
+    base.update(kwargs)
+    return base
+
+
+def test_success_formula_matches_existing_rules():
+    assert oiq.is_success(1, 10, 4, "OF", -35, False) is True
+    assert oiq.is_success(1, 10, 3, "OF", -35, False) is False
+    assert oiq.is_success(2, 8, 4, "OF", -35, False) is True
+    assert oiq.is_success(2, 8, 3, "OF", -35, False) is False
+    assert oiq.is_success(3, 5, 5, "OF", -35, False) is True
+    assert oiq.is_success(3, 5, 4, "OF", -35, False) is False
+    assert oiq.is_success(1, 10, 0, "GL", 4, True) is True
+    # Goal line uses yards to the end zone, not the listed distance.
+    assert oiq.is_success(3, 8, 4, "GL", 4, False) is True
+
+
+def test_blitz_no_is_not_pressure_and_blank_is_untagged():
+    assert oiq.read_blitz("No") == (False, "No pressure", True)
+    assert oiq.read_blitz("No Blitz") == (False, "No pressure", True)
+    assert oiq.read_blitz("0") == (False, "No pressure", True)
+    assert oiq.read_blitz("")[0] is None
+    assert oiq.read_blitz("None") == (False, "No pressure", True)
+    assert oiq.read_blitz("1")[0] is True
+    assert oiq.read_blitz("MIKE A")[0] is True
+    assert oiq.read_blitz("2")[1] == "2 extra rushers"
+
+
+def test_yard_line_formats():
+    assert oiq.get_zone(-12) == "BZ"
+    assert oiq.get_zone("-12") == "BZ"
+    assert oiq.get_zone("+35") == "FZ"
+    assert oiq.get_zone("OWN 25") == "OF"
+    assert oiq.get_zone("OPP 15") == "RZ"
+    assert oiq.get_zone("OPP 8") == "GL"
+    assert oiq.get_zone("50") == "MF"
+    assert oiq.get_zone("midfield") == "MF"
+    assert oiq.get_zone("") is None
+    assert oiq.get_zone("nope") is None
+
+
+def test_play_type_aliases_and_skips():
+    assert oiq.classify_play_type("Play Action")[0] == "Pass"
+    assert oiq.classify_play_type("Screen")[0] == "Pass"
+    assert oiq.classify_play_type("PA")[0] == "Pass"
+    assert oiq.classify_play_type("RPO")[0] == "RPO"
+    assert oiq.classify_play_type("Punt")[0] is None
+    assert oiq.classify_play_type("Kickoff")[0] is None
+
+
+def test_aliases_and_os_prefix_still_work():
+    df = pd.DataFrame([{
+        "DOWN": 1, "DISTANCE": 10, "YARD LINE": -30, "RUN/PASS": "Pass",
+        "GAIN": 12, "FRONT": "4-2-5", "COV": "Cover 3", "PRESSURE": "No",
+        "FORMATION": "Trips", "PLAY NAME": "Mesh",
+    }])
+    mapped, matched, missing = oiq.map_columns(df)
+    assert matched["DN"] == "DOWN"
+    assert matched["PLAY TYPE"] == "RUN/PASS"
+    plays, info = oiq.load_plays(mapped)
+    assert len(plays) == 1
+    assert plays[0]["front"] == "4-2-5"
+    assert plays[0]["blitzed"] is False
+
+    df2 = pd.DataFrame([{"OS DN": 2, "OS DIST": 6, "OS YARD LN": 18, "OS PLAY TYPE": "Run", "OS GN/LS": 3}])
+    mapped2, matched2, _ = oiq.map_columns(df2)
+    assert "DN" in matched2
+    plays2, _ = oiq.load_plays(mapped2)
+    assert len(plays2) == 1
+    assert plays2[0]["zone"] == "RZ"
+
+
+def test_skipped_rows_are_counted():
+    rows = [
+        _row(),
+        _row(**{"PLAY TYPE": "Punt", "YARD LN": -40}),
+        _row(**{"PLAY TYPE": "Run", "YARD LN": ""}),
+        _row(**{"PLAY TYPE": "RPO", "GN/LS": 9}),
+        _row(**{"PLAY TYPE": "Play Action", "GN/LS": 11}),
+    ]
+    plays, info = oiq.load_plays(pd.DataFrame(rows))
+    assert info["raw_rows"] == 5
+    assert info["loaded"] == 3
+    assert info["skipped"] == 2
+    assert any("Punt" in k or "not a run or pass" in k for k in info["skip_counts"])
+    assert "yard line missing or not readable" in info["skip_counts"]
+    assert {p["rp"] for p in plays} == {"Run", "RPO", "Pass"}
+
+
+def test_pressure_rate_uses_tagged_snaps_only():
+    rows = [
+        _row(BLITZ="No"),
+        _row(BLITZ="0"),
+        _row(BLITZ="MIKE A"),
+        _row(BLITZ=""),
+        _row(BLITZ=""),
+    ]
+    plays, _ = oiq.load_plays(pd.DataFrame(rows))
+    pr = oiq.pressure_stats(plays)
+    assert pr["tagged"] == 3
+    assert pr["untagged"] == 2
+    assert pr["pressed"] == 1
+    assert pr["rate_tagged"] == 33
+    assert pr["rate_blank_as_no"] == 20
+
+
+def test_third_and_long_tell_and_counts():
+    rows = []
+    for i in range(10):
+        rows.append(_row(DN=3, DIST=9, COVERAGE="Cover 3" if i < 8 else "Cover 1", BLITZ="No"))
+    plays, _ = oiq.load_plays(pd.DataFrame(rows))
+    tells = oiq.predictability(plays)
+    phrases = [t["phrase"] for t in tells]
+    assert any("3rd & long (7+): Cover 3, 8 of 10 times." == p for p in phrases)
+
+
+def test_small_sample_does_not_create_a_tell():
+    rows = [_row(DN=3, DIST=9, COVERAGE="Cover 3") for _ in range(5)]
+    plays, _ = oiq.load_plays(pd.DataFrame(rows))
+    assert oiq.predictability(plays) == []
+
+
+def test_formation_family_does_not_guess_unfamiliar_names():
+    assert oiq.formation_family("2x2") == "2x2"
+    assert oiq.formation_family("3x1 Trips") == "3x1 / trips"
+    assert oiq.formation_family("Empty") == "Empty"
+    assert oiq.formation_family("Ace TE") == "Tight end set"
+    assert oiq.formation_family("Doubles") is None
+    assert oiq.formation_family("I-Form") is None
+
+
+def test_report_outputs_agree_on_pressure_and_snaps():
+    rows = []
+    for i in range(12):
+        rows.append(_row(BLITZ="No" if i < 9 else "FIRE ZONE", COVERAGE="Cover 3", DN=1, DIST=10))
+    report = oiq.analyze_dataframe(pd.DataFrame(rows), "Lincoln", "5", "Oct 3")
+    assert report["overview"]["n"] == 12
+    assert report["pressure"]["pressed"] == 3
+    assert report["pressure"]["tagged"] == 12
+    xlsx = oiq.build_excel(report)
+    html = oiq.build_html(report)
+    pptx = oiq.build_pptx(report)
+    assert xlsx[:2] == b"PK"
+    assert "3 of 12" in html
+    assert "Lincoln" in html
+    assert pptx[:2] == b"PK"
+
+    from openpyxl import load_workbook
+    wb = load_workbook(io.BytesIO(xlsx))
+    assert wb.sheetnames[0] == "1. Game Plan Summary"
+    summary = wb["1. Game Plan Summary"]
+    text = " ".join(str(c.value) for row in summary.iter_rows(max_row=20, max_col=8) for c in row if c.value)
+    assert "3 of 12" in text
+    assert "77%" not in text
+
+
+def test_down_distance_pressure_is_not_divided_by_all_plays():
+    rows = [_row(DN=1, DIST=10, BLITZ="No") for _ in range(8)]
+    rows += [_row(DN=3, DIST=8, BLITZ="MIKE A") for _ in range(4)]
+    plays, _ = oiq.load_plays(pd.DataFrame(rows))
+    third = [p for p in plays if p["dn"] == 3]
+    pr = oiq.pressure_stats(third)
+    assert pr["rate_tagged"] == 100
+    assert pr["phrase"] == "100% (4 of 4)"
