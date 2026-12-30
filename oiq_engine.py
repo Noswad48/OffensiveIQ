@@ -112,7 +112,7 @@ CALL_SHEET_ROWS = [
     ("Red zone", lambda p: p["zone"] == "RZ"),
     ("Goal line", lambda p: p["zone"] == "GL"),
     ("Backed up", lambda p: p["zone"] == "BZ"),
-    ("Shot plays", lambda p: p["dist"] >= 7 and p["zone"] in ("OF", "MF", "FZ")),
+    ("Shot plays", lambda p: p.get("rp") in ("Pass", "RPO") and (p.get("gnls") or 0) >= 15),
     ("Versus pressure", lambda p: p.get("blitzed") is True),
 ]
 
@@ -120,7 +120,7 @@ HOW_TO_READ = (
     "How to read this: this film is the next opponent's defense playing other teams. "
     "Yards and success belong to those other offenses, not to us. "
     "Offense won the down means a run or pass gained enough to stay on schedule: "
-    "4+ yards on 1st & 10, half the distance on 2nd, a first down on 3rd or 4th. "
+    "40% of the distance on 1st down, 60% of the distance on 2nd down, and all of it on 3rd or 4th. "
     "A touchdown always counts. A big play is a 10+ yard run or a 15+ yard pass. "
     "Every percentage shows its count. Fewer than 8 snaps is a small sample. "
     "A blank BLITZ cell counts as no pressure, the same as No, No Blitz, None, or 0. "
@@ -129,7 +129,7 @@ HOW_TO_READ = (
 
 OFFENSE_WON_HELP = (
     "Offense won the down means a run or pass gained enough yardage to stay on schedule: "
-    "4+ yards on 1st & 10, half the distance on 2nd, a first down on 3rd/4th. "
+    "40% of the distance on 1st down, 60% of the distance on 2nd down, and all of it on 3rd or 4th. "
     "A touchdown always counts."
 )
 
@@ -289,7 +289,7 @@ def get_zone(y):
 def is_success(dn, dist, gain, zone, yard_ln, is_td):
     """Success = TD (auto), or gained enough yards for the down.
     Goal line/inside 10: measure yards needed to reach end zone.
-    Else: 1st >=40%, 2nd >=50%, 3rd/4th = convert (100%)."""
+    Else: 1st >=40%, 2nd >=60%, 3rd/4th = convert (100%)."""
     if is_td:
         return True
     try:
@@ -310,7 +310,7 @@ def is_success(dn, dist, gain, zone, yard_ln, is_td):
     if dn == 1:
         return gain >= 0.40 * dist
     if dn == 2:
-        return gain >= 0.50 * dist
+        return gain >= 0.60 * dist
     if dn >= 3:
         return gain >= dist
     return None
@@ -767,11 +767,11 @@ def rank_findings(plays, tags, pressure_ok=True):
     findings = []
     seen = set()
 
-    def add(key, score, text):
+    def add(key, score, text, priority=1):
         if key in seen:
             return
         seen.add(key)
-        findings.append((score, text))
+        findings.append((priority, score, text))
 
     for label, lst in _finding_groups(plays):
         n = len(lst)
@@ -786,6 +786,7 @@ def rank_findings(plays, tags, pressure_ok=True):
                     abs(diff) * (n ** 0.5),
                     f"{label}: pressure on {pr['pressed']} of {n} snaps ({pr['rate_tagged']}%). "
                     f"Their overall pressure: {overall_pr['pressed']} of {overall_pr['n']} ({overall_pr['rate_tagged']}%).",
+                    0,
                 )
         if tags["coverage"]:
             top = top_counts(lst, "cov", 1)
@@ -798,6 +799,7 @@ def rank_findings(plays, tags, pressure_ok=True):
                         abs(share - overall_share) * (top[0]["of"] ** 0.5),
                         f"{label}: {top[0]['v']}, {top[0]['n']} of {top[0]['of']}. "
                         f"Overall {top[0]['v']}: {sum(1 for p in plays if p.get('cov') == top[0]['v'])} of {len(_filled(plays, 'cov'))}.",
+                        0,
                     )
         if tags["front"]:
             top = top_counts(lst, "front", 1)
@@ -812,6 +814,7 @@ def rank_findings(plays, tags, pressure_ok=True):
                         abs(share - overall_share) * (top[0]["of"] ** 0.5),
                         f"{label}: {top[0]['v']}, {top[0]['n']} of {top[0]['of']}. "
                         f"Overall {top[0]['v']}: {overall_n} of {len(_filled(plays, 'front'))}.",
+                        3 if str(label).lower().startswith("goal line") and "goal" in str(top[0]["v"]).lower() else 2,
                     )
         row = summarize(lst)
         if row["ypp"] is not None and overall["ypp"] is not None and abs(row["ypp"] - overall["ypp"]) >= COLOR_YARD_GAP:
@@ -844,8 +847,8 @@ def rank_findings(plays, tags, pressure_ok=True):
                     f"Their overall: {overall['ypp']} yards a play on {overall['n']} snaps.",
                 )
 
-    findings.sort(key=lambda item: -item[0])
-    lines = [text for _, text in findings[:6]]
+    findings.sort(key=lambda item: (item[0], -item[1]))
+    lines = [text for _, _, text in findings[:6]]
     if not lines:
         lines.append("No spot with 8 or more snaps sat far from their overall numbers.")
     # Base front and coverage stay in Who they are. Do not repeat them here.
@@ -1187,7 +1190,7 @@ def build_excel(report) -> bytes:
     _banner(ws, 1, f"OFFENSIVE IQ  ·  GAME PLAN SUMMARY  ·  {opp}", nc, sz=18, ht=32)
     meta = "  ·  ".join(x for x in [f"Week {week}" if week else "", date, f"{report['overview']['n']} snaps from other offenses"] if x)
     _note(ws, 2, meta + "   Start here. Print landscape.", nc, sz=11, ht=20, bg="FFEAF2F8")
-    _note(ws, 3, HOW_TO_READ, nc, sz=10, ht=96)
+    _note(ws, 3, HOW_TO_READ, nc, sz=10, ht=120)
     r = 4
     ov = report["overview"]
     pr = report["pressure"]
@@ -1345,15 +1348,15 @@ def build_excel(report) -> bytes:
     ws = wb.create_sheet("6. What Hurt Them")
     _widths(ws, [22, 24, 12, 14, 24, 16, 28, 18])
     _banner(ws, 1, "WHAT HAS HURT THEM  ·  other offenses, not us", 8, sz=16, ht=30)
-    _note(ws, 2, "Facts from other offenses on this film. " + COLOR_KEY, 8, ht=48)
+    _note(ws, 2, "Facts from other offenses on this film. " + COLOR_KEY, 8, ht=56)
     r = 4
     _banner(ws, r, "EXPLOSIVE PLAYS THIS DEFENSE ALLOWED", 8, bg=CTe, sz=13, ht=22)
     r += 1
-    _hdr_row(ws, r, ["Play", "Gain", "Down & distance", "Front", "Coverage", "Field position", "Type", ""])
+    _hdr_row(ws, r, ["Play", "Gain", "Down & distance", "Front", "Coverage", "Field position", "Type"])
     r += 1
     if report["explosives"]:
         for item in report["explosives"]:
-            vals = [item["play"], item["gain"], item["dd"], item["front"], item["cov"], item["zone"], item["type"], ""]
+            vals = [item["play"], item["gain"], item["dd"], item["front"], item["cov"], item["zone"], item["type"]]
             for c, v in enumerate(vals, 1):
                 _sc(ws, r, c, v, sz=10, bg=CW, h="left" if c in (1, 4, 5, 6) else "center")
             r += 1
@@ -1363,7 +1366,7 @@ def build_excel(report) -> bytes:
     r += 1
     _banner(ws, r, "PLAYS WITH THE HIGHEST SUCCESS RATE  ·  4 OR MORE CALLS", 8, bg=CTe, sz=13, ht=22)
     r += 1
-    _hdr_row(ws, r, ["Play", "Calls", "Offense won the down", "Yards / play", "Big plays", "", "", ""])
+    _hdr_row(ws, r, ["Play", "Calls", "Offense won the down", "Yards / play", "Big plays"])
     r += 1
     if report["success_plays"]:
         for row in report["success_plays"]:
@@ -1373,7 +1376,6 @@ def build_excel(report) -> bytes:
                 _mark(f"{row['success']}% ({row['won']} of {row['won_n']})", s_note),
                 row["ypp"],
                 f"{row['explosive']}% ({row['big']} of {row['n']})",
-                "", "", "",
             ]
             for c, v in enumerate(vals, 1):
                 _sc(ws, r, c, v, sz=10, bg=s_bg or CW, h="left" if c in (1, 3) else "center")
@@ -1386,16 +1388,18 @@ def build_excel(report) -> bytes:
     r += 1
     shots = report["shots"]
     if not shots.get("tagged"):
-        _note(ws, r, "PASS ZONE is not tagged. This list needs that column.", 8)
+        _note(ws, r, "PASS ZONE is not tagged. This list needs that column. Zone numbers are the coach's own Hudl tags.", 8)
         r += 2
     elif not shots["rows"]:
         _note(ws, r, f"PASS ZONE was tagged on {shots.get('tagged_n', 0)} snaps. No explosive pass had a pass zone.", 8)
         r += 2
     else:
-        _hdr_row(ws, r, ["Pass zone", "Explosive passes", "Share of explosive passes", "", "", "", "", ""])
+        _note(ws, r, "Pass zone numbers are the coach's own Hudl tags. This report does not rename them.", 8, ht=22)
+        r += 1
+        _hdr_row(ws, r, ["Pass zone", "Explosive passes", "Share of explosive passes"])
         r += 1
         for item in shots["rows"]:
-            vals = [item["zone"], item["n"], f"{item['n']} of {item['of']}", "", "", "", "", ""]
+            vals = [item["zone"], item["n"], f"{item['n']} of {item['of']}"]
             for c, v in enumerate(vals, 1):
                 _sc(ws, r, c, v, sz=10, bg=CW, h="left" if c == 1 else "center")
             r += 1
@@ -1404,7 +1408,7 @@ def build_excel(report) -> bytes:
     def write_hurt(r, blocks, title, item_label):
         _banner(ws, r, title, 8, bg=CTe, sz=13, ht=22)
         r += 1
-        _hdr_row(ws, r, ["Their look", item_label, "Snaps", "Yards / play", "Offense won the down", "Big plays", "Note", ""])
+        _hdr_row(ws, r, ["Their look", item_label, "Snaps", "Yards / play", "Offense won the down", "Big plays", "Note"])
         r += 1
         wrote = False
         for block in blocks:
@@ -1417,7 +1421,7 @@ def build_excel(report) -> bytes:
                     block["look"], item["item"], item["n"], item["ypp"],
                     f"{item['success']}% ({item['won']} of {item['won_n']})" if item["success"] is not None else "—",
                     f"{item['explosive']}% ({item['big']} of {item['n']})",
-                    note, "",
+                    note,
                 ]
                 vals[3] = _mark(item["ypp"], y_note)
                 for c, v in enumerate(vals, 1):
@@ -1462,7 +1466,7 @@ def build_excel(report) -> bytes:
     ws = wb.create_sheet("8. OC Call Sheet")
     _widths(ws, [20, 8, 22, 22, 20, 24, 24, 22])
     _banner(ws, 1, "OC CALL SHEET  ·  facts from film  ·  yellow is your call", 8, sz=16, ht=28)
-    _note(ws, 2, "Left side is what this defense showed, with counts. Yellow boxes are blank for your run calls, pass calls, and notes. Print landscape on letter paper.", 8, ht=28)
+    _note(ws, 2, "Left side is what this defense showed, with counts. Yellow boxes are blank for your run calls, pass calls, and notes. Shot plays are passes and RPOs that gained 15 or more yards. Print landscape on letter paper.", 8, ht=36)
     r = 4
     _hdr_row(ws, r, ["Situation", "Snaps", "Top front", "Top coverage", "Pressure", "Your run calls", "Your pass calls", "Notes"])
     r += 1
@@ -1474,11 +1478,14 @@ def build_excel(report) -> bytes:
         _sc(ws, r, 5, row.get("pressure", ""), sz=11, bg=CL, h="left")
         for c in range(6, 9):
             _sc(ws, r, c, "", bg=CYEL, sz=12)
-        ws.row_dimensions[r].height = 36
+        ws.row_dimensions[r].height = 54
         r += 1
-    _print_setup(ws, fit_height=1, freeze="A5")
+    _print_setup(ws, fit_height=0, freeze="A5")
     ws.page_setup.paperSize = ws.PAPERSIZE_LETTER
     ws.page_setup.orientation = "landscape"
+    ws.page_setup.fitToWidth = 1
+    ws.page_setup.fitToHeight = 0
+    ws.page_setup.fitToPage = True
     ws.page_margins.left = 0.4
     ws.page_margins.right = 0.4
     ws.page_margins.top = 0.4
@@ -1511,7 +1518,7 @@ def build_excel(report) -> bytes:
     ws = wb.create_sheet("10. How to Read")
     _widths(ws, [36, 70, 20, 20, 20, 20, 20, 20])
     _banner(ws, 1, "HOW TO READ THIS AND WHERE THE OLD TABS WENT", 8, sz=16, ht=30)
-    _note(ws, 2, HOW_TO_READ, 8, ht=84)
+    _note(ws, 2, HOW_TO_READ, 8, ht=110)
     r = 4
     _hdr_row(ws, r, ["Old tab", "Where it lives now", "", "", "", "", "", ""])
     r += 1
@@ -1612,11 +1619,11 @@ def build_html(report) -> str:
     ) or "<tr><td colspan='4'>No play was called 4 or more times.</td></tr>"
     shots = report.get("shots") or {}
     if not shots.get("tagged"):
-        shot_html = "<p>PASS ZONE is not tagged. This list needs that column.</p>"
+        shot_html = "<p>PASS ZONE is not tagged. This list needs that column. Zone numbers are the coach's own Hudl tags.</p>"
     elif not shots.get("rows"):
         shot_html = "<p>No explosive pass had a pass zone.</p>"
     else:
-        shot_html = "<table><tr><th>Pass zone</th><th>Explosive passes</th></tr>" + "".join(
+        shot_html = "<p>Pass zone numbers are the coach's own Hudl tags. This report does not rename them.</p><table><tr><th>Pass zone</th><th>Explosive passes</th></tr>" + "".join(
             f"<tr><td>{esc(s['zone'])}</td><td>{s['n']} of {s['of']}</td></tr>" for s in shots["rows"]
         ) + "</table>"
     pressure_note = f"<p>{esc(report.get('pressure_note'))}</p>" if report.get("pressure_note") else ""

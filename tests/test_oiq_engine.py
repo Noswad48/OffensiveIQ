@@ -36,8 +36,13 @@ def _row(**kwargs):
 def test_success_formula_matches_existing_rules():
     assert oiq.is_success(1, 10, 4, "OF", -35, False) is True
     assert oiq.is_success(1, 10, 3, "OF", -35, False) is False
-    assert oiq.is_success(2, 8, 4, "OF", -35, False) is True
-    assert oiq.is_success(2, 8, 3, "OF", -35, False) is False
+    assert oiq.is_success(2, 8, 4, "OF", -35, False) is False
+    assert oiq.is_success(2, 8, 5, "OF", -35, False) is True
+    assert oiq.is_success(2, 10, 5, "OF", -35, False) is False
+    assert oiq.is_success(2, 10, 6, "OF", -35, False) is True
+    assert oiq.is_success(2, 5, 3, "OF", -35, False) is True
+    assert oiq.is_success(2, 7, 4, "OF", -35, False) is False
+    assert oiq.is_success(2, 7, 5, "OF", -35, False) is True
     assert oiq.is_success(3, 5, 5, "OF", -35, False) is True
     assert oiq.is_success(3, 5, 4, "OF", -35, False) is False
     assert oiq.is_success(1, 10, 0, "GL", 4, True) is True
@@ -301,6 +306,33 @@ def test_one_game_with_no_blitz_tags_is_named():
     assert report["pressure_ok"] is True
     assert report["game_notes"] == ["Lincoln: no blitzes are tagged in this game."]
     assert "Lincoln: no blitzes are tagged in this game." in oiq.build_html(report)
+
+
+def test_pressure_and_coverage_tells_rank_above_goal_line_front():
+    rows = []
+    for i in range(20):
+        rows.append(_row(BLITZ="MIKE A" if i < 4 else "No", **{"YARD LN": -30, "OFF FORM": "2x2"}))
+    for i in range(12):
+        rows.append(_row(BLITZ="MIKE A" if i < 9 else "No", **{"OFF FORM": "Empty", "YARD LN": -30}))
+    for i in range(10):
+        rows.append(_row(BLITZ="No", **{"YARD LN": 5, "DEF FRONT": "Goal Line", "OFF FORM": "I-Form"}))
+    report = oiq.analyze_dataframe(pd.DataFrame(rows), "Lincoln", "5", "")
+    texts = report["takeaways"]
+    empty_i = next(i for i, t in enumerate(texts) if t.startswith("Empty: pressure"))
+    goal_lines = [i for i, t in enumerate(texts) if t.startswith("Goal line") and "Goal Line" in t]
+    assert not goal_lines or empty_i < goal_lines[0]
+    assert texts[0].startswith("Empty: pressure")
+
+
+def test_shot_plays_are_explosive_passes_not_every_long_yardage_snap():
+    rows = [
+        _row(**{"PLAY TYPE": "Pass", "GN/LS": 18, "DIST": 10, "YARD LN": -30}),
+        _row(**{"PLAY TYPE": "Run", "GN/LS": 4, "DIST": 10, "YARD LN": -30}),
+        _row(**{"PLAY TYPE": "Pass", "GN/LS": 8, "DIST": 10, "YARD LN": -30}),
+    ]
+    report = oiq.analyze_dataframe(pd.DataFrame(rows), "Lincoln", "5", "")
+    shot = [r for r in report["call_sheet"] if r["name"] == "Shot plays"][0]
+    assert shot["n"] == 1
 
 
 def test_down_distance_pressure_is_not_divided_by_all_plays():
